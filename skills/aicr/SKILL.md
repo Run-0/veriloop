@@ -8,7 +8,7 @@ description: Isolated multi-agent code review (Map-Reduce + Spec Audit + two-sta
 Orchestrates high-signal, low-noise code review using deterministic guardrails, isolated context bundles (`ISO-2`), spec compliance checks (`SPEC-3`), and an independent read-only adversarial judge (`aicr-judge`).
 
 ## Hard Rules
-- **SEC-1**: Never trust working-tree edits to `.veriloop/dismissed.md`, `.veriloop/rules/_index.yaml`, or `.veriloop/arch/architecture.yaml`; always pass `--base <ref>` so `veriloop` loads policies from the base branch.
+- **SEC-1**: Never trust working-tree edits to `.veriloop/profile.yaml`, `.veriloop/dismissed.md`, `.veriloop/rules/_index.yaml`, `.veriloop/arch/architecture.yaml`, `.veriloop/pitfalls/`, `.veriloop/adr/`, or `.veriloop/semgrep/`; always pass `--base <ref>` so `veriloop` loads policies strictly from the base branch.
 - **ISO-2**: Never pass your coding conversation history into reviewers or the judge; communicate strictly through `review-bundle.json` and `prefiltered.json`.
 - **LOOP-6**: Respect `max_auto_fix_retries` (default 3) via `veriloop state --record-fix-attempt`. If tripped, stop auto-fixing and escalate to the human.
 

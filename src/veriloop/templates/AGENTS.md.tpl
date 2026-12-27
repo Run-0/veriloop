@@ -9,7 +9,7 @@ Keep this file concise (<= 100 lines / <= 4 KB). Put detailed rules under `.veri
 
 ## Non-Negotiable Red Lines
 1. Never delete tests, add `.skip`/`@pytest.mark.skip`/`@Disabled`/`t.Skip`/`#[ignore]`, or weaken assertions to pass checks.
-2. Never edit protected policy files (`.veriloop/dismissed.md`, `.veriloop/arch/architecture.yaml`, `.veriloop/rules/_index.yaml`, `.github/workflows/**`) silently without explicit human approval.
+2. Never edit protected policy files (`.veriloop/profile.yaml`, `.veriloop/dismissed.md`, `.veriloop/arch/architecture.yaml`, `.veriloop/rules/_index.yaml`, `.veriloop/semgrep/**`, `.github/workflows/**`) silently without explicit human approval.
 3. Keep changes scoped to the task; verify cross-layer contracts whenever editing APIs, DTOs, schemas, or migrations.
 
 ## Progressive Context Index (Read on Demand)

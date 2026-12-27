@@ -8,7 +8,9 @@ from pathlib import Path
 
 import pytest
 
+from veriloop.cli import main as cli_main
 from veriloop.gates.runner import run_check
+from veriloop.git_utils import BaseRefNotFoundError, get_ref_sha
 from tests.conftest import git, init_git_repo, write_text
 
 
@@ -226,3 +228,46 @@ def test_gate3_new_deps_and_gate4_contract_drift_and_sarif(tmp_path: Path) -> No
     sarif = json.loads(sarif_out.read_text(encoding="utf-8"))
     assert sarif["version"] == "2.1.0"
     assert len(sarif["runs"][0]["results"]) >= 2
+
+
+def test_explicit_missing_base_fails_fast_and_merge_base_ignores_teammate_main_commits(
+    tmp_path: Path,
+) -> None:
+    repo = _make_base_repo(tmp_path, "mb")
+    write_text(repo, "src/my_feature.py", "X = 1\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "chore: add feature file")
+
+    # Fork feature branch before teammate advances `main`
+    git(repo, "checkout", "-b", "feat/my-work")
+    write_text(repo, "src/my_feature.py", "X = 2\n")
+    git(repo, "add", "src/my_feature.py")
+    git(repo, "commit", "-m", "feat: update my_feature")
+
+    # Teammate merges protected architecture.yaml + unrelated files onto `main`
+    git(repo, "checkout", "main")
+    arch_file = repo / ".veriloop/arch/architecture.yaml"
+    arch_file.write_text(
+        arch_file.read_text(encoding="utf-8") + "\n# teammate comment on main\n",
+        encoding="utf-8",
+    )
+    for idx in range(5):
+        write_text(repo, f"teammate/file_{idx}.py", f"VAL = {idx}\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "chore: teammate update on main [arch-change]")
+    latest_main_sha = get_ref_sha(repo, "main")
+
+    # Back on un-rebased feature branch
+    git(repo, "checkout", "feat/my-work")
+
+    # 1. Explicit nonexistent `--base` MUST fail fast (never silent 0-file fallback to HEAD)
+    with pytest.raises(BaseRefNotFoundError):
+        run_check(repo, mode="fast", base="origin/does-not-exist", write_default_report=False)
+    assert cli_main(["check", "--fast", "--base", "origin/does-not-exist", "--path", str(repo)]) == 2
+
+    # 2. Diff uses merge-base (only `src/my_feature.py`), while SEC-1 policy reads latest `main`!
+    rep = run_check(repo, mode="fast", base="main", write_default_report=False)
+    assert rep.changed_files == ["src/my_feature.py"]
+    assert rep.base_sha == latest_main_sha
+    assert rep.error_count == 0
+    assert rep.exit_code == 0

@@ -283,7 +283,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(raw_args)
     if hasattr(args, "func"):
-        return int(args.func(args))
+        try:
+            return int(args.func(args))
+        except ValueError as exc:
+            from veriloop.git_utils import BaseRefNotFoundError
+
+            if isinstance(exc, BaseRefNotFoundError):
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            raise
     parser.print_help()
     return 0
 

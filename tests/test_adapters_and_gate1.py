@@ -128,3 +128,41 @@ registered_top_dirs: ["backend", ".veriloop"]
     assert "arch:unregistered-top-dir" in rule_ids
     boundary_f = next(f for f in g1.findings if f.rule_id == "arch:no-domain-to-infra")
     assert ".veriloop/adr/ADR-0001.md" in boundary_f.related_docs
+
+
+def test_gate1_fast_mode_catches_cycle_on_second_file_in_module(tmp_path: Path) -> None:
+    repo = init_git_repo(tmp_path / "cyc2")
+    write_text(repo, ".veriloop/profile.yaml", "version: 1\ntier: standard\n")
+    write_text(
+        repo,
+        ".veriloop/arch/architecture.yaml",
+        """
+version: 1
+modules:
+  - name: alpha
+    paths: ["pkg/alpha/**"]
+    allow_imports_from: ["alpha", "beta"]
+  - name: beta
+    paths: ["pkg/beta/**"]
+    allow_imports_from: ["alpha", "beta"]
+registered_top_dirs: ["pkg", ".veriloop"]
+""",
+    )
+    write_text(repo, "pkg/__init__.py", "")
+    write_text(repo, "pkg/alpha/__init__.py", "")
+    write_text(repo, "pkg/alpha/a1.py", "from pkg.beta.b import B\nA1 = B\n")
+    write_text(repo, "pkg/alpha/a2.py", "A2 = 1\n")
+    write_text(repo, "pkg/beta/__init__.py", "")
+    write_text(repo, "pkg/beta/b.py", "from pkg.alpha.a1 import A1\nB = A1\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "base")
+
+    # Modify ONLY a2.py (sorts AFTER unchanged a1.py) to also participate in alpha -> beta cycle
+    git(repo, "checkout", "-b", "feat/a2")
+    write_text(repo, "pkg/alpha/a2.py", "from pkg.beta.b import B\nA2 = B\n")
+
+    report = run_check(repo, mode="fast", base="main", write_default_report=False)
+    g1 = next(g for g in report.gates if g.gate == "gate-1-architecture")
+    cyc = [f for f in g1.findings if f.rule_id == "arch:circular-module-dependency"]
+    assert len(cyc) == 1
+    assert cyc[0].file == "pkg/alpha/a2.py"

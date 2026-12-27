@@ -16,8 +16,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: Run-0/veriloop@v0.1.0
+      - uses: Run-0/veriloop@v0.1.1
         with:
           mode: full
           base: origin/${{ github.base_ref }}
           sarif: .veriloop/reports/guardrail.sarif
+          upload-sarif: "true"

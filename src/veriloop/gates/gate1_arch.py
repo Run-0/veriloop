@@ -125,7 +125,7 @@ def run_gate1(
     report_scope = set(repo_files) if mode == "full" else set(changed_existing)
 
     module_graph: dict[str, set[str]] = defaultdict(set)
-    edge_sample: dict[tuple[str, str], tuple[str, int, str]] = {}
+    edges_by_pair: dict[tuple[str, str], list[tuple[str, int, str]]] = defaultdict(list)
 
     for adapter in get_registered_adapters():
         if not adapter.supports(scan_targets):
@@ -150,7 +150,7 @@ def run_gate1(
                 continue
 
             module_graph[src_name].add(dst_name)
-            edge_sample.setdefault((src_name, dst_name), (edge.source_file, edge.line, edge.raw_import))
+            edges_by_pair[(src_name, dst_name)].append((edge.source_file, edge.line, edge.raw_import))
 
             allowed = {str(a) for a in src_mod.get("allow_imports_from", [])}
             if dst_name not in allowed and edge.source_file in report_scope:
@@ -182,13 +182,17 @@ def run_gate1(
 
     # 3. Circular module dependency detection
     for cycle in _find_cycles(module_graph):
-        pair = (cycle[0], cycle[1])
-        sample_file, sample_line, _ = edge_sample.get(pair, (ARCH_REL_PATH, 1, ""))
-        if mode == "fast" and report_scope and not any(
-            edge_sample.get((cycle[i], cycle[i + 1]), ("", 0, ""))[0] in report_scope
-            for i in range(len(cycle) - 1)
-        ):
+        cycle_edges: list[tuple[str, int, str]] = []
+        for i in range(len(cycle) - 1):
+            cycle_edges.extend(edges_by_pair.get((cycle[i], cycle[i + 1]), []))
+        scoped_edges = [e for e in cycle_edges if e[0] in report_scope]
+        if mode == "fast" and report_scope and not scoped_edges:
             continue
+        sample_file, sample_line, _ = (
+            scoped_edges[0]
+            if scoped_edges
+            else (cycle_edges[0] if cycle_edges else (ARCH_REL_PATH, 1, ""))
+        )
         chain = " -> ".join(cycle)
         findings.append(
             Finding(

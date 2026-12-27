@@ -283,10 +283,21 @@ def test_incremental_two_round_review_and_pr_comment_anti_422(tmp_path: Path) ->
 
 
 def test_repo_manifests_and_action_yml_are_valid() -> None:
-    action_data = yaml.safe_load((REPO_ROOT / "action.yml").read_text(encoding="utf-8"))
+    import re
+    from veriloop import __version__
+
+    action_text = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+    action_data = yaml.safe_load(action_text)
     assert action_data["runs"]["using"] == "composite"
     assert "mode" in action_data["inputs"]
     assert "reviewer-cmd" in action_data["inputs"]
+    assert "github-token" in action_data["inputs"]
+    assert "upload-sarif" in action_data["inputs"]
+    assert "RUNNER_TEMP" in action_text
+
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert re.search(r'(?m)^license\s*=\s*"MIT"\s*$', pyproject_text)
+    assert re.search(rf'(?m)^version\s*=\s*"{re.escape(__version__)}"\s*$', pyproject_text)
 
     ci_data = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assert "test" in ci_data["jobs"]
@@ -305,9 +316,11 @@ def test_repo_manifests_and_action_yml_are_valid() -> None:
         "disabled",
     }
     assert set(plugin.keys()).issubset(allowed_keys)
+    assert plugin["version"] == __version__
 
     claude_plugin = json.loads((REPO_ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
     assert claude_plugin["name"] == "veriloop"
+    assert claude_plugin["version"] == __version__
 
     hooks = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
     assert hooks["veriloop-session-context"]["enabled"] is True

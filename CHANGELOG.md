@@ -2,6 +2,18 @@
 
 All notable changes to `veriloop` are documented in this file.
 
+## [0.1.1] - 2026-12-28
+
+### Fixed
+- **Fail-Fast `--base` Resolution (`git_utils.py`, `cli.py`)**: Explicit `--base <ref>` flags now raise `BaseRefNotFoundError` (exit code `2`) with actionable fetch guidance instead of silently falling back to `HEAD` (`0 file(s)` false green in shallow clones or typos).
+- **PR Three-Dot `merge-base` Diff Semantics (`git_utils.py`)**: `collect_changes()` now computes `git merge-base <base> HEAD` so commits merged into `<base>` by teammates after branching are no longer flagged as reverse edits in Gate 2/3/4 or misaligned in `pr-comment`, while `SEC-1` policy loading continues reading strictly from the latest `<base>`.
+- **GitHub Composite Action (`action.yml`)**: Auto-fetches `origin/<base_ref>` on shallow checkouts, adds `github-token` input (default `${{ github.token }}`) so `post-pr-comments: "true"` works out of the box, adds opt-in `upload-sarif` (`codeql-action/upload-sarif@v3`), and writes logs under `${RUNNER_TEMP:-/tmp}` for Windows runner safety.
+- **Gate 1 Fast-Mode Cycle Detection (`gate1_arch.py`)**: Tracks all import edges per `(src_module, dst_module)` pair so cycles introduced via a second file in an existing module are reliably caught in `--fast` mode.
+
+### Changed
+- **PEP 639 Packaging (`pyproject.toml`)**: Migrated to `license = "MIT"` + `license-files = ["LICENSE"]` (`setuptools>=77.0`), eliminating setuptools deprecation warnings ahead of the 2027-02-18 cutoff, and added isolated wheel build & install smoke tests to CI.
+- **Docs & Community Templates**: Synced `.veriloop/profile.yaml` protection across `AGENTS.md.tpl` and `skills/`, added README status badges, and added GitHub Issue & Pull Request templates.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

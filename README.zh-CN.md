@@ -1,5 +1,10 @@
 # veriloop
 
+[![CI](https://github.com/Run-0/veriloop/actions/workflows/ci.yml/badge.svg)](https://github.com/Run-0/veriloop/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Run-0/veriloop)](https://github.com/Run-0/veriloop/releases)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
+
 > **Verify + Loop**：面向 **AI Agent 驱动开发** 的开源工具无关工程质量闭环套件——将「自进化项目规则库 → 5 维确定性架构门禁 → 隔离多 Agent 交叉评审（`aicr`）→ 风险分级终审与经验回流」串成持续复利的工程飞轮。
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
@@ -37,7 +42,7 @@ veriloop init --tier standard --with-claude --with-hook
 | **Antigravity** | 根目录 `plugin.json` + 跨平台 `hooks.json`（`veriloop hook`）+ `rules/AGENTS.md` + `skills/` + `agents/` |
 | **Claude Code** | `.claude-plugin/plugin.json` + `CLAUDE.md` 指针（`veriloop init --with-claude`），复用同一套 `skills/` 与 `agents/` |
 | **Codex CLI / Cursor / Windsurf / Copilot / Gemini CLI** | 统一读取 `AGENTS.md` + 开放 `SKILL.md` 规范技能 + 独立 `veriloop` CLI |
-| **GitHub Actions（零密钥默认模式）** | `uses: Run-0/veriloop@v0.1.0`（`action.yml`，默认零密钥确定性门禁，按需开启 AI 评审） |
+| **GitHub Actions（零密钥默认模式）** | `uses: Run-0/veriloop@v0.1.1`（`action.yml`，默认零密钥确定性门禁，按需开启 AI 评审与 SARIF 上传） |
 
 ## 三档渐进复杂度
 

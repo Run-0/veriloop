@@ -11,6 +11,10 @@ from pathlib import Path
 from typing import Iterable
 
 
+class BaseRefNotFoundError(ValueError):
+    """Raised when an explicitly requested Git base ref does not exist."""
+
+
 @dataclass
 class DiffFile:
     """Represents a changed file between a base ref and the working tree."""
@@ -98,18 +102,39 @@ def get_head_sha(repo_root: Path) -> str | None:
     return get_ref_sha(repo_root, "HEAD")
 
 
+def get_merge_base(repo_root: Path, base_ref: str, head_ref: str = "HEAD") -> str | None:
+    """Compute common ancestor SHA (`git merge-base`) for PR three-dot diff semantics."""
+    if not base_ref or not ref_exists(repo_root, base_ref) or not ref_exists(repo_root, head_ref):
+        return None
+    res = run_git(repo_root, ["merge-base", base_ref, head_ref])
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    return None
+
+
 def resolve_base_ref(
     repo_root: Path,
     explicit_base: str | None = None,
     configured_base: str | None = None,
 ) -> str | None:
-    """Resolve the best available Git base reference."""
+    """Resolve the best available Git base reference.
+
+    Raises `BaseRefNotFoundError` when an explicitly supplied `--base` ref does not exist,
+    preventing silent fallback to `HEAD` (0-file false green in shallow clones or typos).
+    """
     if not is_git_repo(repo_root):
         return None
-    candidates: list[str] = []
     if explicit_base:
-        candidates.append(explicit_base)
-    if configured_base and configured_base not in candidates:
+        if ref_exists(repo_root, explicit_base):
+            return explicit_base
+        raise BaseRefNotFoundError(
+            f"Base Git ref {explicit_base!r} does not exist in '{repo_root}'. "
+            "Fetch the base branch first (e.g. `git fetch origin <branch>`, or set "
+            "`fetch-depth: 0` on `actions/checkout` in GitHub Actions)."
+        )
+
+    candidates: list[str] = []
+    if configured_base:
         candidates.append(configured_base)
     for default_ref in ("origin/main", "main", "origin/master", "master"):
         if default_ref not in candidates:
@@ -118,9 +143,6 @@ def resolve_base_ref(
     head_sha = get_head_sha(repo_root)
     for cand in candidates:
         if ref_exists(repo_root, cand):
-            # If user explicitly specified a base, always honor it even if HEAD == base.
-            if explicit_base and cand == explicit_base:
-                return cand
             return cand
 
     if head_sha and ref_exists(repo_root, "HEAD~1"):
@@ -355,10 +377,14 @@ def collect_changes(
     if not is_git_repo(repo_root):
         return []
 
-    compare_ref = incremental_from or base_ref
     diff_text = ""
-    if compare_ref and ref_exists(repo_root, compare_ref):
-        res = run_git(repo_root, ["diff", "-U3", "--no-color", "--find-renames", compare_ref])
+    if incremental_from and ref_exists(repo_root, incremental_from):
+        res = run_git(repo_root, ["diff", "-U3", "--no-color", "--find-renames", incremental_from])
+        if res.returncode == 0:
+            diff_text = res.stdout
+    elif base_ref and ref_exists(repo_root, base_ref):
+        compare_target = get_merge_base(repo_root, base_ref, "HEAD") or base_ref
+        res = run_git(repo_root, ["diff", "-U3", "--no-color", "--find-renames", compare_target])
         if res.returncode == 0:
             diff_text = res.stdout
     elif get_head_sha(repo_root):

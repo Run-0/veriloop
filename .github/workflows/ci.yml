@@ -40,3 +40,50 @@ jobs:
 
       - name: Dogfooding self-check with veriloop
         run: veriloop check --full --base HEAD
+
+      - name: Wheel packaging and isolated install smoke test
+        shell: python
+        run: |
+          import os, subprocess, sys, tempfile, venv
+          from pathlib import Path
+
+          with tempfile.TemporaryDirectory(prefix="veriloop-wheel-smoke-") as td:
+              root = Path(td)
+              dist = root / "dist"
+              dist.mkdir()
+              subprocess.run(
+                  [sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", str(dist), "."],
+                  check=True,
+              )
+              wheels = list(dist.glob("veriloop-*.whl"))
+              assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+
+              env_dir = root / "venv"
+              venv.create(env_dir, with_pip=True)
+              bin_dir = env_dir / ("Scripts" if os.name == "nt" else "bin")
+              v_py = str(bin_dir / ("python.exe" if os.name == "nt" else "python"))
+              v_cli = str(bin_dir / ("veriloop.exe" if os.name == "nt" else "veriloop"))
+
+              subprocess.run([v_py, "-m", "pip", "install", "--quiet", str(wheels[0])], check=True)
+              ver = subprocess.run([v_cli, "--version"], capture_output=True, text=True, check=True)
+              print("Installed wheel:", ver.stdout.strip())
+
+              demo_proj = root / "proj"
+              demo_proj.mkdir()
+              subprocess.run([v_cli, "init", "--tier", "standard", "--path", str(demo_proj)], check=True)
+              assert (demo_proj / ".veriloop" / "profile.yaml").is_file()
+              assert (demo_proj / ".veriloop" / "arch" / "architecture.yaml").is_file()
+
+              prompt_check = subprocess.run(
+                  [
+                      v_py,
+                      "-c",
+                      "from veriloop.review.cross_model import _load_role_prompt; "
+                      "txt = _load_role_prompt('aicr-judge'); "
+                      "assert 'Mandatory 5-Point Adversarial Falsification Protocol' in txt",
+                  ],
+                  cwd=str(demo_proj),
+                  check=True,
+              )
+              assert prompt_check.returncode == 0
+              print("Wheel isolated install smoke test passed.")

@@ -8,7 +8,7 @@ description: Proposal-confirmed knowledge evolution (4->1 and 4->3) to add, merg
 Turns bug fixes, sign-off verdicts, and architecture decisions into compounding repository memory — strictly via **Propose Diff -> Human Confirm -> Write & Reindex**.
 
 ## Never Silent-Write Rule
-NEVER modify `.veriloop/rules/`, `.veriloop/arch/`, `.veriloop/adr/`, `.veriloop/pitfalls/`, `.veriloop/semgrep/`, or `.veriloop/dismissed.md` without first showing the exact proposed action and file diff to the human and receiving explicit approval.
+NEVER modify `.veriloop/profile.yaml`, `.veriloop/rules/`, `.veriloop/arch/`, `.veriloop/adr/`, `.veriloop/pitfalls/`, `.veriloop/semgrep/`, or `.veriloop/dismissed.md` without first showing the exact proposed action and file diff to the human and receiving explicit approval.
 
 ## 5 Supported Atomic Evolution Actions
 1. **`ADD`**: Create a new structured card (`PIT-xxxx-<slug>.md`, `ADR-xxxx-<slug>.md`, scoped rule, or `DISM-xxxx` entry).
@@ -25,4 +25,4 @@ NEVER modify `.veriloop/rules/`, `.veriloop/arch/`, `.veriloop/adr/`, `.veriloop
 - Cross-project universal engineering rules belong in the upstream `veriloop` plugin `rules/AGENTS.md` (propose separately; never bloat it beyond 80 lines / 4 KB).
 
 ## Commit Guidance (`SEC-1`)
-When approved changes touch protected policy files (`architecture.yaml`, `dismissed.md`, `_index.yaml`, `semgrep/`), remind the user to include `[arch-change]` or `[guardrail-update]` in their commit message so `pre-push` and CI recognize the human-approved update.
+When approved changes touch protected policy files (`profile.yaml`, `architecture.yaml`, `dismissed.md`, `_index.yaml`, `semgrep/`), remind the user to include `[arch-change]` or `[guardrail-update]` in their commit message so `pre-push` and CI recognize the human-approved update.

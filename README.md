@@ -1,5 +1,10 @@
 # veriloop
 
+[![CI](https://github.com/Run-0/veriloop/actions/workflows/ci.yml/badge.svg)](https://github.com/Run-0/veriloop/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Run-0/veriloop)](https://github.com/Run-0/veriloop/releases)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
+
 > **Verify + Loop**: A tool-agnostic engineering quality closed-loop for AI-agent driven development — combining **self-evolving project rules**, **isolated multi-agent code review (`aicr`)**, **5-gate deterministic guardrails**, and **risk-tiered sign-off**.
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
@@ -37,7 +42,7 @@ veriloop init --tier standard --with-claude --with-hook
 | **Antigravity** | Root `plugin.json` + `hooks.json` (`veriloop hook`) + `rules/AGENTS.md` + `skills/` + `agents/` |
 | **Claude Code** | `.claude-plugin/plugin.json` + `CLAUDE.md` pointer (`veriloop init --with-claude`) reusing `skills/` & `agents/` |
 | **Codex CLI / Cursor / Windsurf / Copilot / Gemini CLI** | Standard `AGENTS.md` + open `SKILL.md` skills + standalone `veriloop` CLI |
-| **GitHub Actions (Zero Secrets)** | `uses: Run-0/veriloop@v0.1.0` (`action.yml`, deterministic check by default + opt-in AI review) |
+| **GitHub Actions (Zero Secrets)** | `uses: Run-0/veriloop@v0.1.1` (`action.yml`, deterministic check by default + opt-in AI review & SARIF upload) |
 
 ## Progressive 3-Tier Model
 

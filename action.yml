@@ -47,6 +47,14 @@ inputs:
     description: "GitHub Review event mode: 'comment' or 'request-changes'"
     required: false
     default: "comment"
+  github-token:
+    description: "GitHub token used when post-pr-comments is 'true' (defaults to github.token)"
+    required: false
+    default: ${{ github.token }}
+  upload-sarif:
+    description: "Upload generated SARIF report to GitHub Code Scanning ('true' or 'false'; requires security-events: write)"
+    required: false
+    default: "false"
 
 runs:
   using: "composite"
@@ -61,6 +69,7 @@ runs:
       run: python -m pip install --no-cache-dir "${{ github.action_path }}"
 
     - name: Run deterministic guardrails
+      id: guardrails
       shell: bash
       env:
         VL_MODE: ${{ inputs.mode }}
@@ -80,6 +89,15 @@ runs:
         if [ -z "$EFFECTIVE_BASE" ] && [ -n "$GH_BASE_REF" ]; then
           EFFECTIVE_BASE="origin/$GH_BASE_REF"
         fi
+        if [ -n "$EFFECTIVE_BASE" ] && ! git rev-parse --verify --quiet "${EFFECTIVE_BASE}^{commit}" >/dev/null 2>&1; then
+          if [[ "$EFFECTIVE_BASE" == origin/* ]]; then
+            BASE_BRANCH="${EFFECTIVE_BASE#origin/}"
+            git fetch --no-tags origin "${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}" || true
+            if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ] && ! git merge-base "$EFFECTIVE_BASE" HEAD >/dev/null 2>&1; then
+              git fetch --no-tags --unshallow || true
+            fi
+          fi
+        fi
         if [ -n "$EFFECTIVE_BASE" ]; then
           ARGS+=("--base" "$EFFECTIVE_BASE")
         fi
@@ -89,19 +107,29 @@ runs:
         if [ -n "$VL_SARIF" ]; then
           ARGS+=("--sarif" "$VL_SARIF")
         fi
+        LOG_FILE="${RUNNER_TEMP:-/tmp}/veriloop-check.log"
         set +e
-        veriloop "${ARGS[@]}" | tee /tmp/veriloop-check.log
+        veriloop "${ARGS[@]}" | tee "$LOG_FILE"
         RC=${PIPESTATUS[0]}
         set -e
+        if [ -n "$VL_SARIF" ] && [ -f "$VL_SARIF" ] && [ -n "${GITHUB_OUTPUT:-}" ]; then
+          echo "sarif_exists=true" >> "$GITHUB_OUTPUT"
+        fi
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
           {
             echo "## Veriloop Guardrails ($VL_MODE)"
             echo '```text'
-            cat /tmp/veriloop-check.log
+            cat "$LOG_FILE"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
         fi
         exit "$RC"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && steps.guardrails.outputs.sarif_exists == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif }}
 
     - name: Optional cross-model AI review
       if: inputs.reviewer-cmd != ''
@@ -113,6 +141,7 @@ runs:
         VL_FALSIFIER_CMD: ${{ inputs.falsifier-cmd }}
         VL_POST_PR: ${{ inputs.post-pr-comments }}
         VL_PR_MODE: ${{ inputs.pr-comment-mode }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
         GH_BASE_REF: ${{ github.base_ref }}
         PR_NUM: ${{ github.event.pull_request.number }}
       run: |

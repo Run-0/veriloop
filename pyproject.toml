@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "veriloop"
-version = "0.1.0"
+version = "0.1.1"
 description = "Tool-agnostic engineering quality closed-loop for AI-agent driven development: self-evolving rules, multi-agent code review, and deterministic guardrails."
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [
   { name = "Veriloop Contributors" }
@@ -16,7 +17,6 @@ keywords = ["ai-agents", "code-review", "guardrails", "architecture", "sarif", "
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
