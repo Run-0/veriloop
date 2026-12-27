@@ -1,0 +1,7 @@
+version: 1
+scopes:
+  - id: cross-layer-contracts
+    paths: ["backend/application/**", "frontend/src/types/**", "db/migrations/**"]
+    rule_files:
+      - ".veriloop/rules/cross-layer-contracts.md"
+    pitfall_tags: ["contract", "truncation", "schema"]

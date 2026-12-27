@@ -1,0 +1,65 @@
+version: 1
+project:
+  name: "fullstack-demo"
+  tier: "standard"
+  stacks: ["python", "typescript"]
+
+modules:
+  - name: "domain"
+    paths: ["backend/domain/**"]
+    allow_imports_from: ["domain", "shared"]
+    adr: ".veriloop/adr/ADR-0001-hexagonal-boundaries.md"
+  - name: "application"
+    paths: ["backend/application/**"]
+    allow_imports_from: ["domain", "application", "shared"]
+  - name: "infrastructure"
+    paths: ["backend/infrastructure/**"]
+    allow_imports_from: ["domain", "application", "infrastructure", "shared"]
+  - name: "shared"
+    paths: ["backend/shared/**"]
+    allow_imports_from: ["shared"]
+  - name: "frontend"
+    paths: ["frontend/src/**"]
+    allow_imports_from: ["frontend"]
+
+registered_top_dirs: ["backend", "frontend", "db", "tests", "scripts", ".veriloop"]
+
+protected_paths:
+  hard_deny_silent_edit:
+    - ".github/workflows/**"
+    - ".veriloop/semgrep/**"
+    - ".veriloop/arch/architecture.yaml"
+    - ".veriloop/dismissed.md"
+    - ".veriloop/rules/_index.yaml"
+  warn_on_edit:
+    - ".veriloop/rules/**"
+    - ".veriloop/adr/**"
+
+test_integrity:
+  enabled: true
+  test_globs: ["tests/**", "**/*test*.py", "**/*spec*.ts"]
+  block_deleted_tests_without_tag: true
+  forbid_skip_markers:
+    - ".skip("
+    - "xit("
+    - "xdescribe("
+    - "@pytest.mark.skip"
+    - "@Disabled"
+    - "@Ignore"
+    - "t.Skip("
+    - "#[ignore]"
+  max_escape_hatch_additions: 2
+
+scope_guard:
+  max_files_changed_warn: 20
+  max_lines_changed_warn: 800
+  max_unrelated_modules_warn: 3
+  flag_new_dependencies: true
+
+contract_groups:
+  - name: "profile-badge-contract"
+    watch_globs:
+      - "frontend/src/types/**"
+      - "backend/application/**"
+      - "db/migrations/**"
+      - "**/*.sql"

@@ -1,0 +1,27 @@
+{
+  "veriloop-session-context": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "veriloop hook session-start",
+        "timeout": 5
+      }
+    ]
+  },
+  "veriloop-protected-paths-guard": {
+    "enabled": false,
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|mcp_agy-fast_fast_apply_edits",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "veriloop hook pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

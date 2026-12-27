@@ -1,0 +1,22 @@
+{
+  "name": "veriloop",
+  "displayName": "Veriloop",
+  "description": "Engineering quality closed-loop for AI-agent development: self-evolving rules, isolated multi-agent code review (aicr), and 5-gate architectural guardrails.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Veriloop Contributors",
+    "url": "https://github.com/veriloop-dev/veriloop"
+  },
+  "homepage": "https://github.com/veriloop-dev/veriloop",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/veriloop-dev/veriloop"
+  },
+  "suggestedPrompts": [
+    "Bootstrap veriloop in this repository with standard tier",
+    "Run /aicr on my current changes against main",
+    "Run /solo-signoff to review guardrail and aicr findings",
+    "Run /evolve to record this bug fix into project pitfalls",
+    "Run /doc-garden to audit .veriloop rules health"
+  ]
+}

@@ -1,0 +1,84 @@
+version: 1
+project:
+  name: "$project_name"
+  tier: "$tier"
+  stacks: $stacks_yaml
+
+# Gate 1: Module & layer boundaries (customize paths & allow_imports_from for your repo)
+modules:
+  - name: "domain"
+    paths: ["src/domain/**", "backend/domain/**"]
+    allow_imports_from: ["domain", "shared"]
+  - name: "application"
+    paths: ["src/app/**", "src/application/**", "backend/application/**"]
+    allow_imports_from: ["domain", "application", "shared"]
+  - name: "infrastructure"
+    paths: ["src/infra/**", "src/infrastructure/**", "backend/infrastructure/**"]
+    allow_imports_from: ["domain", "application", "infrastructure", "shared"]
+  - name: "shared"
+    paths: ["src/shared/**", "backend/shared/**"]
+    allow_imports_from: ["shared"]
+
+registered_top_dirs: $top_dirs_yaml
+
+# Gate 2: Protected paths & test integrity (SEC-1 + RUN-4)
+protected_paths:
+  hard_deny_silent_edit:
+    - ".github/workflows/**"
+    - ".veriloop/semgrep/**"
+    - ".veriloop/arch/architecture.yaml"
+    - ".veriloop/dismissed.md"
+    - ".veriloop/rules/_index.yaml"
+  warn_on_edit:
+    - ".veriloop/rules/**"
+    - ".veriloop/adr/**"
+    - "package-lock.json"
+    - "pnpm-lock.yaml"
+    - "poetry.lock"
+    - "uv.lock"
+    - "go.sum"
+    - "Cargo.lock"
+    - "pom.xml"
+    - "build.gradle*"
+
+test_integrity:
+  enabled: true
+  test_globs: ["tests/**", "test/**", "**/__tests__/**", "**/*test*", "**/*spec*"]
+  block_deleted_tests_without_tag: true
+  forbid_skip_markers:
+    - ".skip("
+    - "xit("
+    - "xdescribe("
+    - "@pytest.mark.skip"
+    - "@Disabled"
+    - "@Ignore"
+    - "t.Skip("
+    - "#[ignore]"
+  max_escape_hatch_additions: 2
+
+# Gate 3: Scope & weird maintenance guard
+scope_guard:
+  max_files_changed_warn: 20
+  max_lines_changed_warn: 800
+  max_unrelated_modules_warn: 3
+  flag_new_dependencies: true
+
+# Gate 4: Cross-layer contract groups
+contract_groups:
+  - name: "api-dto-db"
+    watch_globs:
+      - "frontend/src/types/**"
+      - "src/types/**"
+      - "**/dto/**"
+      - "**/schema/**"
+      - "**/schemas/**"
+      - "openapi*.yaml"
+      - "**/*.proto"
+      - "db/migrations/**"
+      - "**/*.sql"
+
+# Gate 5: Semgrep promoted hard rules
+semgrep:
+  enabled: true
+  rule_dirs: [".veriloop/semgrep"]
+  fail_on_severity: ["ERROR"]
