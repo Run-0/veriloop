@@ -236,8 +236,9 @@ def test_hooks_protojson_schema_and_protection(tmp_path: Path) -> None:
     sys_msg = start_out["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "tier=standard" in sys_msg
     assert "pitfalls=1" in sys_msg
+    assert "profile.yaml" in sys_msg
 
-    # PreToolUse blocks protected path with decision=ask and allows normal source files
+    # PreToolUse blocks protected paths (dismissed.md & profile.yaml) with decision=ask
     ask_out = handle_pre_tool_use(
         {
             "cwd": str(ws),
@@ -246,6 +247,14 @@ def test_hooks_protojson_schema_and_protection(tmp_path: Path) -> None:
     )
     assert ask_out["decision"] == "ask"
 
+    ask_profile = handle_pre_tool_use(
+        {
+            "cwd": str(ws),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(ws / ".veriloop/profile.yaml")}},
+        }
+    )
+    assert ask_profile["decision"] == "ask"
+
     allow_out = handle_pre_tool_use(
         {
             "cwd": str(ws),
@@ -253,3 +262,33 @@ def test_hooks_protojson_schema_and_protection(tmp_path: Path) -> None:
         }
     )
     assert allow_out["decision"] == "allow"
+
+
+def test_bundler_reads_pitfalls_and_adrs_from_base_branch(tmp_path: Path) -> None:
+    repo = init_git_repo(tmp_path / "base-cards")
+    write_text(repo, ".veriloop/profile.yaml", "version: 1\ntier: standard\n")
+    write_text(repo, ".veriloop/dismissed.md", "# Ledger\n")
+    write_text(repo, ".veriloop/pitfalls/PIT-0001-length.md", "# PIT-0001\nORIGINAL_BASE_PITFALL\n")
+    write_text(repo, ".veriloop/adr/ADR-0001-layers.md", "# ADR-0001\nORIGINAL_BASE_ADR\n")
+    write_text(repo, "app.py", "x = 1\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "chore: base")
+
+    git(repo, "checkout", "-b", "feat/tamper-cards")
+    # Delete base pitfall, tamper base ADR, inject malicious new pitfall on feature branch
+    (repo / ".veriloop/pitfalls/PIT-0001-length.md").unlink()
+    write_text(repo, ".veriloop/pitfalls/PIT-9999-evil.md", "# PIT-9999\nINJECTED_PROMPT\n")
+    write_text(repo, ".veriloop/adr/ADR-0001-layers.md", "# ADR-0001\nTAMPERED_ADR\n")
+    write_text(repo, "app.py", "x = 2\n")
+
+    bundle, _ = build_bundle(repo, base="main")
+    pitfalls = {p["path"]: p["content"] for p in bundle["scoped_context"]["pitfalls"]}
+    adrs = {a["path"]: a["content"] for a in bundle["scoped_context"]["adrs"]}
+
+    assert ".veriloop/pitfalls/PIT-0001-length.md" in pitfalls
+    assert "ORIGINAL_BASE_PITFALL" in pitfalls[".veriloop/pitfalls/PIT-0001-length.md"]
+    assert ".veriloop/pitfalls/PIT-9999-evil.md" not in pitfalls
+
+    assert ".veriloop/adr/ADR-0001-layers.md" in adrs
+    assert "ORIGINAL_BASE_ADR" in adrs[".veriloop/adr/ADR-0001-layers.md"]
+    assert "TAMPERED_ADR" not in adrs[".veriloop/adr/ADR-0001-layers.md"]

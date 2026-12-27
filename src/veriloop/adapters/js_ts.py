@@ -184,14 +184,9 @@ def _resolve_specifier(
     return None
 
 
-def _find_depcruise_binary(repo_root: Path) -> str | None:
-    local_bins = [
-        repo_root / "node_modules" / ".bin" / "depcruise.cmd",
-        repo_root / "node_modules" / ".bin" / "depcruise",
-    ]
-    for path in local_bins:
-        if path.is_file():
-            return str(path)
+def _find_depcruise_binary(repo_root: Path | None = None) -> str | None:
+    """Resolve `depcruise` strictly from system PATH (never execute untrusted repo node_modules/.bin)."""
+    _ = repo_root
     return shutil.which("depcruise")
 
 

@@ -14,6 +14,7 @@ from typing import Any
 _PROTECTED_SUFFIXES_OR_PREFIXES: tuple[str, ...] = (
     ".github/workflows/",
     ".veriloop/semgrep/",
+    ".veriloop/profile.yaml",
     ".veriloop/arch/architecture.yaml",
     ".veriloop/dismissed.md",
     ".veriloop/rules/_index.yaml",
@@ -107,7 +108,7 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     msg = (
         f"[veriloop] Active tier={tier} | pitfalls={pitfall_count} | open_findings={open_findings}\n"
         "Read root AGENTS.md before editing; run `veriloop check --fast` after changes.\n"
-        "Protected policy files (.veriloop/dismissed.md, architecture.yaml, _index.yaml, semgrep/, workflows/) require human approval."
+        "Protected policy files (.veriloop/profile.yaml, dismissed.md, architecture.yaml, _index.yaml, semgrep/, workflows/) require human approval."
     )
     return {
         "injectSteps": [

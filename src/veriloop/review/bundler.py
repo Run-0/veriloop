@@ -22,6 +22,7 @@ from veriloop.git_utils import (
     find_repo_root,
     get_ci_pr_metadata_texts,
     get_head_sha,
+    list_files_at_ref,
     list_tracked_and_untracked_files,
     read_file_at_ref,
     ref_exists,
@@ -85,24 +86,57 @@ def _collect_scoped_rules_and_cards(
         if txt:
             rules_content.append({"path": rf, "content": txt[:6000]})
 
-    # Collect relevant pitfalls and ADRs
+    # Collect relevant pitfalls and ADRs honoring SEC-1 base-branch reading
+    use_strict_base = bool(
+        read_from_base
+        and base_ref
+        and ref_exists(repo_root, base_ref)
+        and policy.profile_source == "base"
+    )
+
     pitfalls: list[dict[str, str]] = []
-    pitfall_dir = repo_root / CONFIG_DIR / "pitfalls"
-    if pitfall_dir.is_dir():
-        for pf in sorted(pitfall_dir.glob("PIT-*.md")):
-            txt = pf.read_text(encoding="utf-8", errors="replace")
-            rel = to_posix(pf.relative_to(repo_root))
-            lower_txt = txt.lower()
-            if not matched_tags or any(tag in lower_txt for tag in matched_tags):
+    if use_strict_base and base_ref:
+        base_pitfalls = [
+            p
+            for p in list_files_at_ref(repo_root, base_ref, f"{CONFIG_DIR}/pitfalls")
+            if Path(p).name.startswith("PIT-") and p.endswith(".md")
+        ]
+        for rel in base_pitfalls:
+            txt = read_file_at_ref(repo_root, base_ref, rel)
+            if not txt:
+                continue
+            if not matched_tags or any(tag in txt.lower() for tag in matched_tags):
                 pitfalls.append({"path": rel, "content": txt[:3000]})
+    else:
+        pitfall_dir = repo_root / CONFIG_DIR / "pitfalls"
+        if pitfall_dir.is_dir():
+            for pf in sorted(pitfall_dir.glob("PIT-*.md")):
+                rel = to_posix(pf.relative_to(repo_root))
+                txt = _read_text_preferring_base(repo_root, rel, base_ref, read_from_base)
+                if not txt:
+                    continue
+                if not matched_tags or any(tag in txt.lower() for tag in matched_tags):
+                    pitfalls.append({"path": rel, "content": txt[:3000]})
 
     adrs: list[dict[str, str]] = []
-    adr_dir = repo_root / CONFIG_DIR / "adr"
-    if adr_dir.is_dir():
-        for af in sorted(adr_dir.glob("ADR-*.md")):
-            txt = af.read_text(encoding="utf-8", errors="replace")
-            rel = to_posix(af.relative_to(repo_root))
-            adrs.append({"path": rel, "content": txt[:3000]})
+    if use_strict_base and base_ref:
+        base_adrs = [
+            p
+            for p in list_files_at_ref(repo_root, base_ref, f"{CONFIG_DIR}/adr")
+            if Path(p).name.startswith("ADR-") and p.endswith(".md")
+        ]
+        for rel in base_adrs:
+            txt = read_file_at_ref(repo_root, base_ref, rel)
+            if txt:
+                adrs.append({"path": rel, "content": txt[:3000]})
+    else:
+        adr_dir = repo_root / CONFIG_DIR / "adr"
+        if adr_dir.is_dir():
+            for af in sorted(adr_dir.glob("ADR-*.md")):
+                rel = to_posix(af.relative_to(repo_root))
+                txt = _read_text_preferring_base(repo_root, rel, base_ref, read_from_base)
+                if txt:
+                    adrs.append({"path": rel, "content": txt[:3000]})
 
     return {
         "rule_files": rules_content,

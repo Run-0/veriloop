@@ -20,3 +20,8 @@ All notable changes to `veriloop` are documented in this file.
 - **CI & Demo**:
   - Zero-secret composite `action.yml` and repository dogfooding `.github/workflows/ci.yml`.
   - `examples/fullstack-demo/` fixture and `setup_demo.py` generator exercising 6 planted real-world scenarios.
+
+### Security
+- **Cross-Model Execution & Prompt Isolation**: `veriloop review` now trusts `review.reviewer_cmd` / `falsifier_cmd` only from `<base>` `.veriloop/profile.yaml` or explicit CLI flags, executes commands strictly with `shell=False` (`shlex.split` + cross-platform executable resolution), runs Stage 1 roles concurrently, and loads only package-bundled role prompts (`src/veriloop/prompts/*.md`) instead of target-repo `agents/*.md`.
+- **Complete `SEC-1` Coverage**: Added `.veriloop/profile.yaml` to `hard_deny_silent_edit` and `PreToolUse` hook guards; enforced `<base>`-branch reading for `.veriloop/pitfalls/`, `.veriloop/adr/`, and Gate 5 `.veriloop/semgrep/*.yaml` rules on established repositories; restricted `js_ts` `depcruise` discovery to system `PATH` only (never executing repo `node_modules/.bin/`).
+- **Strict Intent Tag & Idempotent `gh` Publishing**: Gate 2 requires bracketed tags (`[arch-change]`, `[guardrail-update]`, `[test-update]`) in commit messages and PR title/body (bare names accepted only as exact GitHub PR labels); `veriloop pr-comment` supersedes prior bot reviews on both REST API and local `gh` CLI paths.

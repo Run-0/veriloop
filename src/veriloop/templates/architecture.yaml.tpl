@@ -26,6 +26,7 @@ protected_paths:
   hard_deny_silent_edit:
     - ".github/workflows/**"
     - ".veriloop/semgrep/**"
+    - ".veriloop/profile.yaml"
     - ".veriloop/arch/architecture.yaml"
     - ".veriloop/dismissed.md"
     - ".veriloop/rules/_index.yaml"

@@ -211,6 +211,54 @@ def _publish_via_gh_cli(repo_root: Path, pr_number: int, payload: dict[str, Any]
         check=True,
     )
     slug = repo_res.stdout.strip()
+
+    # Idempotently mark previous veriloop reviews as superseded before posting (fail-open)
+    try:
+        list_res = subprocess.run(
+            [gh_bin, "api", f"repos/{slug}/pulls/{pr_number}/reviews?per_page=100"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if list_res.returncode == 0 and list_res.stdout.strip():
+            existing = json.loads(list_res.stdout)
+            if isinstance(existing, list):
+                for rev in existing:
+                    if not isinstance(rev, dict):
+                        continue
+                    body = str(rev.get("body", ""))
+                    rev_id = rev.get("id")
+                    if (
+                        rev_id
+                        and REVIEW_MARKER in body
+                        and "Superseded by newer veriloop review" not in body
+                    ):
+                        subprocess.run(
+                            [
+                                gh_bin,
+                                "api",
+                                f"repos/{slug}/pulls/{pr_number}/reviews/{rev_id}",
+                                "--method",
+                                "PUT",
+                                "--input",
+                                "-",
+                            ],
+                            input=json.dumps(
+                                {"body": f"{body}\n\n---\n_Superseded by newer veriloop review._"}
+                            ),
+                            cwd=repo_root,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            check=False,
+                        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
     api_payload = {
         "event": payload["event"],
         "body": payload["body"],
@@ -262,7 +310,7 @@ def publish_pr_review(
         api_base = f"https://api.github.com/repos/{repo_slug}/pulls/{pr_number}/reviews"
         # Annotate previous veriloop reviews as superseded on incremental re-runs
         try:
-            existing = _github_api_request("GET", api_base, token)
+            existing = _github_api_request("GET", f"{api_base}?per_page=100", token)
             if isinstance(existing, list):
                 for rev in existing:
                     if isinstance(rev, dict) and REVIEW_MARKER in str(rev.get("body", "")):

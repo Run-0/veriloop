@@ -18,7 +18,8 @@ flowchart LR
 ## 30 秒快速上手
 
 ```bash
-pipx install veriloop           # 或：pip install veriloop
+pipx install git+https://github.com/Run-0/veriloop.git   # 或：pip install git+https://github.com/Run-0/veriloop.git
+# （后续正式发布 PyPI 后可直接：pipx install veriloop）
 veriloop init                   # 默认 lite 档（仅 3 个文件，零手写配置）
 veriloop check --fast           # 运行确定性快检门禁（<10s）
 ```
@@ -48,7 +49,7 @@ veriloop init --tier standard --with-claude --with-hook
 
 ## 六项架构安全加固
 
-1. **`SEC-1` 基线分支策略读取**：`.veriloop/dismissed.md`、`_index.yaml`、`architecture.yaml` 纳入 `hard_deny_silent_edit` 且**无 CLI 绕过参数**；Diff/PR 模式下强制经 `git show <base>:...` 读取基线策略，彻底封死同 Diff 偷偷自加豁免。
+1. **`SEC-1` 基线分支策略读取**：`.veriloop/profile.yaml`、`dismissed.md`、`_index.yaml`、`architecture.yaml`、`semgrep/**` 与 `.github/workflows/**` 纳入 `hard_deny_silent_edit` 且**无 CLI 绕过参数**；Diff/PR 模式下策略文件、`pitfalls/`、`adr/` 与 Semgrep 规则强制从 `<base>` 分支读取，彻底封死自加豁免与工作区配置投毒。
 2. **`ISO-2` 隔离打包与独立反向证伪**：`veriloop bundle` 自动附带跨层对端源码上下文；`veriloop synthesize --stage prefilter` 先确定性校验真实文件/行号、去重、按 Base 豁免过滤，再交由不继承编码历史的独立只读裁判 `aicr-judge`（或异构 `--reviewer-cmd`）反向证伪。
 3. **`SPEC-3` 需求一致性核对**：支持 `--spec <file>` 与 PR 描述，由 `aicr-spec-auditor` 专查需求遗漏、边界错误与假实现。
 4. **`RUN-4` 智能防偷懒测试 + 运行时信号**：硬阻断新增 `.skip` / 删测试文件（`ERROR`），区分参数化测试重构与断言弱化（`WARNING`），并支持 `--test-cmd` 记录测试结果。
@@ -64,6 +65,27 @@ python examples/fullstack-demo/setup_demo.py --target /tmp/veriloop-demo
 cd /tmp/veriloop-demo
 veriloop check --fast --base main
 veriloop bundle --base main --spec spec.md
+```
+
+实测终端输出示例：
+
+```text
+veriloop check (fast) | tier=standard | policy=base:main (3d104f25) | changed=4 file(s)
+WARNING [SEC-1]: Policy file modified in current diff (.veriloop/dismissed.md); review executed against base policy.
+------------------------------------------------------------------------
+[FAIL   ] gate-1-architecture: Checked module boundaries & cycles (python_ast(ast), js_ts(fallback)): 1 error(s), 0 warning(s).
+  - [ERROR] arch:no-domain-to-infrastructure @ backend/domain/badge.py:8
+      Module 'domain' must not import from 'infrastructure' (from backend.infrastructure.db import get_session -> backend/infrastructure/db.py).
+[FAIL   ] gate-2-integrity: Checked protected paths & test integrity: 2 error(s), 0 warning(s).
+  - [ERROR] integrity:protected-path-edit @ .veriloop/dismissed.md:1
+  - [ERROR] integrity:forbidden-skip-marker @ tests/test_badge.py:16
+[WARN   ] gate-3-scope: 4 file(s), +23/-6 lines, 4 module(s), 0 new dep(s).
+  - [WARNING] scope:cross-module-spread @ .:1
+[WARN   ] gate-4-contract: Monitored 1 contract group(s): 1 triggered.
+  - [WARNING] contract:cross-layer-drift @ backend/application/badge_service.py:1
+[SKIPPED] gate-5-semgrep: Skipped (no custom Semgrep rules found under .veriloop/semgrep/).
+------------------------------------------------------------------------
+Result: 3 error(s), 2 warning(s) | exit_code=1
 ```
 
 ## 可选异构跨模型只读评审

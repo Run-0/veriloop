@@ -137,6 +137,17 @@ def read_file_at_ref(repo_root: Path, ref: str, rel_path: str) -> str | None:
     return None
 
 
+def list_files_at_ref(repo_root: Path, ref: str, subdir: str) -> list[str]:
+    """List files under `subdir` strictly from a Git ref via `git ls-tree` (SEC-1)."""
+    posix_dir = to_posix(subdir)
+    if not ref or not posix_dir:
+        return []
+    res = run_git(repo_root, ["ls-tree", "-r", "--name-only", ref, "--", posix_dir])
+    if res.returncode != 0:
+        return []
+    return sorted(to_posix(line.strip()) for line in res.stdout.splitlines() if line.strip())
+
+
 def get_dirty_paths(repo_root: Path) -> set[str]:
     """Return paths with uncommitted (staged, unstaged, or untracked) working-tree edits."""
     if not is_git_repo(repo_root):
@@ -172,10 +183,10 @@ def get_commit_messages(repo_root: Path, base_ref: str | None) -> list[str]:
     return [msg.strip() for msg in res.stdout.split("\x1e") if msg.strip()]
 
 
-def get_ci_pr_metadata_texts() -> list[str]:
-    """Extract PR title, body, and label names when running inside GitHub Actions CI."""
+def get_ci_pr_text_fields() -> list[str]:
+    """Extract PR title and body texts when running inside GitHub Actions CI."""
     texts: list[str] = []
-    for env_key in ("VERILOOP_PR_TITLE", "VERILOOP_PR_LABELS", "VERILOOP_PR_BODY"):
+    for env_key in ("VERILOOP_PR_TITLE", "VERILOOP_PR_BODY"):
         val = os.environ.get(env_key, "").strip()
         if val:
             texts.append(val)
@@ -192,17 +203,47 @@ def get_ci_pr_metadata_texts() -> list[str]:
                         val = pr.get(key)
                         if isinstance(val, str) and val.strip():
                             texts.append(val.strip())
-                    labels = pr.get("labels") or []
-                    if isinstance(labels, list):
-                        names = [
-                            str(lbl.get("name", "")).strip()
-                            for lbl in labels
-                            if isinstance(lbl, dict) and lbl.get("name")
-                        ]
-                        if names:
-                            texts.append(" ".join(names))
             except (OSError, ValueError):
                 pass
+    return texts
+
+
+def get_ci_pr_labels() -> set[str]:
+    """Extract exact GitHub PR label names from CI env or GITHUB_EVENT_PATH."""
+    labels: set[str] = set()
+    env_labels = os.environ.get("VERILOOP_PR_LABELS", "").strip()
+    if env_labels:
+        for raw_lbl in re.split(r"[,\n]", env_labels):
+            cleaned = raw_lbl.strip()
+            if cleaned:
+                labels.add(cleaned)
+
+    event_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+    if event_path:
+        path = Path(event_path)
+        if path.is_file():
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                pr = payload.get("pull_request") or {}
+                if isinstance(pr, dict):
+                    raw_list = pr.get("labels") or []
+                    if isinstance(raw_list, list):
+                        for lbl in raw_list:
+                            if isinstance(lbl, dict) and lbl.get("name"):
+                                cleaned = str(lbl["name"]).strip()
+                                if cleaned:
+                                    labels.add(cleaned)
+            except (OSError, ValueError):
+                pass
+    return labels
+
+
+def get_ci_pr_metadata_texts() -> list[str]:
+    """Extract PR title, body, and label names when running inside GitHub Actions CI."""
+    texts = get_ci_pr_text_fields()
+    labels = sorted(get_ci_pr_labels())
+    if labels:
+        texts.append(" ".join(labels))
     return texts
 
 

@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from veriloop.gates.runner import run_check
 from tests.conftest import git, init_git_repo, write_text
 
@@ -84,6 +86,60 @@ def test_gate2_sec1_uncommitted_vs_committed_intent_tag(tmp_path: Path) -> None:
     rep3 = run_check(repo, mode="fast", base="main", write_default_report=False)
     g2_3 = next(g for g in rep3.gates if g.gate == "gate-2-integrity")
     assert any(f.rule_id == "integrity:protected-path-edit" and f.level == "ERROR" for f in g2_3.findings)
+
+
+def test_gate2_protects_profile_yaml_and_tightens_intent_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for env_key in ("VERILOOP_PR_TITLE", "VERILOOP_PR_BODY", "VERILOOP_PR_LABELS", "GITHUB_EVENT_PATH"):
+        monkeypatch.delenv(env_key, raising=False)
+
+    repo = _make_base_repo(tmp_path, "sec1-tags")
+    git(repo, "checkout", "-b", "feat/tags")
+
+    # 1. Modifying .veriloop/profile.yaml without tag -> ERROR
+    write_text(repo, ".veriloop/profile.yaml", "version: 1\ntier: lite\n")
+    rep_prof = run_check(repo, mode="fast", base="main", write_default_report=False)
+    g2_prof = next(g for g in rep_prof.gates if g.gate == "gate-2-integrity")
+    assert any(
+        f.rule_id == "integrity:protected-path-edit" and f.file == ".veriloop/profile.yaml" and f.level == "ERROR"
+        for f in g2_prof.findings
+    )
+
+    # Revert profile.yaml, then edit dismissed.md with an UNBRACKETED commit message mentioning arch-change
+    git(repo, "checkout", "--", ".veriloop/profile.yaml")
+    write_text(repo, ".veriloop/dismissed.md", "# Ledger\n### DISM-0100 | sneaky\n")
+    git(repo, "add", ".veriloop/dismissed.md")
+    git(repo, "commit", "-m", "fix: refine arch-change detection")
+
+    # Unbracketed commit message MUST NOT authorize protected-path edit
+    rep_unbracketed = run_check(repo, mode="fast", base="main", write_default_report=False)
+    g2_unb = next(g for g in rep_unbracketed.gates if g.gate == "gate-2-integrity")
+    assert any(f.rule_id == "integrity:protected-path-edit" and f.level == "ERROR" for f in g2_unb.findings)
+
+    # Unbracketed PR title MUST NOT authorize protected-path edit either
+    monkeypatch.setenv("VERILOOP_PR_TITLE", "Fix arch-change detector false positive")
+    rep_title = run_check(repo, mode="fast", base="main", write_default_report=False)
+    g2_title = next(g for g in rep_title.gates if g.gate == "gate-2-integrity")
+    assert any(f.rule_id == "integrity:protected-path-edit" and f.level == "ERROR" for f in g2_title.findings)
+
+    # Exact GitHub PR label DOES authorize when working tree is clean -> WARNING
+    monkeypatch.setenv("VERILOOP_PR_LABELS", "bug, arch-change")
+    rep_label = run_check(repo, mode="fast", base="main", write_default_report=False)
+    g2_label = next(g for g in rep_label.gates if g.gate == "gate-2-integrity")
+    assert not any(f.level == "ERROR" for f in g2_label.findings)
+    assert any(f.rule_id == "integrity:protected-path-authorized" and f.level == "WARNING" for f in g2_label.findings)
+
+    # Clear PR env vars, add a bracketed commit `[arch-change]` -> WARNING
+    monkeypatch.delenv("VERILOOP_PR_TITLE")
+    monkeypatch.delenv("VERILOOP_PR_LABELS")
+    write_text(repo, ".veriloop/dismissed.md", "# Ledger\n### DISM-0100 | approved\n")
+    git(repo, "add", ".veriloop/dismissed.md")
+    git(repo, "commit", "-m", "[arch-change] add exemption rule")
+    rep_ok = run_check(repo, mode="fast", base="main", write_default_report=False)
+    g2_ok = next(g for g in rep_ok.gates if g.gate == "gate-2-integrity")
+    assert not any(f.level == "ERROR" for f in g2_ok.findings)
+    assert any(f.rule_id == "integrity:protected-path-authorized" and f.level == "WARNING" for f in g2_ok.findings)
 
 
 def test_gate2_run4_parametrize_refactor_vs_weakening_and_skip(tmp_path: Path) -> None:

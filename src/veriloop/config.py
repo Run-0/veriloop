@@ -23,6 +23,7 @@ REPORTS_DIR_REL = f"{CONFIG_DIR}/reports"
 DEFAULT_HARD_DENY_PATHS: tuple[str, ...] = (
     ".github/workflows/**",
     ".veriloop/semgrep/**",
+    ".veriloop/profile.yaml",
     ".veriloop/arch/architecture.yaml",
     ".veriloop/dismissed.md",
     ".veriloop/rules/_index.yaml",
@@ -312,6 +313,7 @@ class PolicyBundle:
     policy_source: str
     base_ref: str | None
     base_sha: str | None
+    profile_source: str = "missing"
     policy_modified_in_diff: list[str] = field(default_factory=list)
     codeowners_rules: list[tuple[str, list[str]]] = field(default_factory=list)
 
@@ -381,20 +383,29 @@ def load_policy(
         else None
     )
     base_profile = None
-    if base_ref and ref_exists(repo_root, base_ref):
+    has_base_ref = bool(base_ref and ref_exists(repo_root, base_ref))
+    if has_base_ref and base_ref:
         base_profile = _safe_load_yaml(read_file_at_ref(repo_root, base_ref, PROFILE_REL_PATH))
 
-    raw_profile = base_profile if base_profile is not None else (local_profile or {})
+    if base_profile is not None:
+        raw_profile = base_profile
+        profile_src = "base"
+    elif local_profile is not None:
+        raw_profile = local_profile
+        profile_src = "first-init" if has_base_ref else "working_tree"
+    else:
+        raw_profile = {}
+        profile_src = "missing"
     profile = _deep_merge(DEFAULT_PROFILE, raw_profile)
 
     read_from_base = bool(profile.get("review", {}).get("read_policy_from_base", True))
-    base_sha = get_ref_sha(repo_root, base_ref) if (base_ref and ref_exists(repo_root, base_ref)) else None
+    base_sha = get_ref_sha(repo_root, base_ref) if (has_base_ref and base_ref) else None
 
     arch_text, arch_src = _read_policy_text(repo_root, ARCH_REL_PATH, base_ref, read_from_base)
     idx_text, idx_src = _read_policy_text(repo_root, RULES_INDEX_REL_PATH, base_ref, read_from_base)
     dism_text, dism_src = _read_policy_text(repo_root, DISMISSED_REL_PATH, base_ref, read_from_base)
 
-    sources = {s for s in (arch_src, idx_src, dism_src) if s != "missing"}
+    sources = {s for s in (profile_src, arch_src, idx_src, dism_src) if s != "missing"}
     if "base" in sources and base_ref:
         short_sha = base_sha[:8] if base_sha else "unknown"
         policy_source = f"base:{base_ref} ({short_sha})"
@@ -423,6 +434,7 @@ def load_policy(
         policy_source=policy_source,
         base_ref=base_ref,
         base_sha=base_sha,
+        profile_source=profile_src,
         policy_modified_in_diff=modified_policy,
         codeowners_rules=codeowners_rules,
     )

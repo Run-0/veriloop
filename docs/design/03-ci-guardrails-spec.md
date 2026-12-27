@@ -48,11 +48,12 @@ modules:
 
 registered_top_dirs: ["src", "backend", "frontend", "db", "tests", "docs", ".veriloop", ".github"]
 
-# 维度 2：受保护路径与防偷懒作弊守卫（SEC-1：含 dismissed.md 与 rules/_index.yaml）
+# 维度 2：受保护路径与防偷懒作弊守卫（SEC-1：含 profile.yaml、dismissed.md 与 rules/_index.yaml）
 protected_paths:
-  hard_deny_silent_edit:           # 本地未提交始终 ERROR（无 CLI 绕过）；仅经人类确认的 commit/PR 意图标签降为 WARNING
+  hard_deny_silent_edit:           # 本地未提交始终 ERROR（无 CLI 绕过）；仅经人类确认的方括号 commit/PR 标签或精确 PR Label 降为 WARNING
     - ".github/workflows/**"
     - ".veriloop/semgrep/**"
+    - ".veriloop/profile.yaml"
     - ".veriloop/arch/architecture.yaml"
     - ".veriloop/dismissed.md"
     - ".veriloop/rules/_index.yaml"
@@ -114,7 +115,7 @@ semgrep:
 | 技术栈 | 阶段 | 主力方案与降级行为 |
 | :--- | :--- | :--- |
 | **Python** | Phase 1 | Python 原生 `ast` 模块 100% 精准解析绝对/相对 `import` + DFS 循环依赖检测 |
-| **TS / JS** | Phase 1 | 优先桥接 `dependency-cruiser --output-type json`；未安装时使用支持相对路径与 `tsconfig.json` `paths` 的静态扫描并显式标注 `mode: fallback` |
+| **TS / JS** | Phase 1 | 优先桥接系统 `PATH` 上的 `dependency-cruiser --output-type json`（绝不执行仓库内 `node_modules/.bin`）；未安装时使用支持相对路径与 `tsconfig.json` `paths` 的静态扫描并显式标注 `mode: fallback` |
 | **Go** | Phase 2 | 原生 `go list -json ./...`（零第三方依赖，100% 精确依赖图；未装 `go` 时优雅 `skipped`） |
 | **Java / Kotlin** | Phase 2 | 静态 `package` / `import` 边界扫描；**ArchUnit 作为 JVM 构建测试模板文档提供，不通过 Python 子进程桥接** |
 | **Rust / 其他** | 社区插件位 | 通过统一 `LanguageAdapter` 抽象接口扩展 |
@@ -126,8 +127,8 @@ semgrep:
 ### Gate 2：受保护路径与“偷懒作弊”拦截（`SEC-1` + `RUN-4`）
 专门防备 AI Coding Agent 最常见的“为了跑通检查而作弊”行为：
 1. **保护文件静默篡改检测（无 CLI 绕过口子）**：
-   - 检查 `<base>..WORKTREE` 改动；若修改 `hard_deny_silent_edit` 路径（CI 配置、Semgrep 规则、架构契约、`dismissed.md`、`rules/_index.yaml`），**未提交阶段一律报 `ERROR` 逼停 Agent**（不提供 CLI 静默绕过参数）。
-   - 人类明确批准并在 commit message 或 PR 标题/标签中附带 `[arch-change]` / `[guardrail-update]` 后，在 `pre-push` 与 CI 中降为 **`WARNING`** 强制进入模块 4 终审（且 `SEC-1` 仍坚持从 `<base>` 读取基线策略）。
+   - 检查 `<base>..WORKTREE` 改动；若修改 `hard_deny_silent_edit` 路径（CI 配置、Semgrep 规则、`profile.yaml`、架构契约、`dismissed.md`、`rules/_index.yaml`），**未提交阶段一律报 `ERROR` 逼停 Agent**（不提供 CLI 静默绕过参数）。
+   - 人类明确批准并在 commit message / PR 标题正文中附带带方括号的 `[arch-change]` / `[guardrail-update]`（或精确 PR Label `arch-change` / `guardrail-update`）后，在 `pre-push` 与 CI 中降为 **`WARNING`** 强制进入模块 4 终审（且 `SEC-1` 仍坚持从 `<base>` 读取基线策略、`pitfalls/`、`adr/` 与 Semgrep 规则）。
    - 修改 `warn_on_edit` 路径（规则文档、依赖锁文件）→ **`WARNING`**。
 2. **智能测试完整性与防弱化检测（`RUN-4`）**：
    - **`ERROR`（硬阻断）**：

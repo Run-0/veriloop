@@ -49,7 +49,7 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-veriloop = ["templates/**/*", "templates/*"]
+veriloop = ["templates/**/*", "templates/*", "prompts/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

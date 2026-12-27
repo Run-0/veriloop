@@ -3,18 +3,31 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 import yaml
 
 from veriloop.adapters.go_list import GoListAdapter, _parse_go_list_stream, extract_edges_from_go_packages
 from veriloop.adapters.java_kotlin import JavaKotlinAdapter
+from veriloop.adapters.js_ts import JsTsAdapter
 from veriloop.config import load_policy
 from veriloop.gates.gate5_semgrep import parse_semgrep_json, run_gate5
+from veriloop.git_utils import collect_changes
 from veriloop.review.bundler import build_bundle
-from veriloop.review.cross_model import extract_json_from_llm_output, run_cross_model_review
-from veriloop.review.pr_commenter import REVIEW_MARKER, build_pr_review_payload
+from veriloop.review.cross_model import (
+    extract_json_from_llm_output,
+    invoke_reviewer_cmd,
+    run_cross_model_review,
+)
+from veriloop.review.pr_commenter import (
+    REVIEW_MARKER,
+    _publish_via_gh_cli,
+    build_pr_review_payload,
+)
 from veriloop.review.synthesizer import render_report
 from tests.conftest import git, init_git_repo, write_text
 
@@ -299,3 +312,217 @@ def test_repo_manifests_and_action_yml_are_valid() -> None:
     hooks = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
     assert hooks["veriloop-session-context"]["enabled"] is True
     assert hooks["veriloop-protected-paths-guard"]["enabled"] is False
+
+    # Verify packaged prompts stay in sync with root plugin agents/*.md
+    for role in (
+        "aicr-module-reviewer",
+        "aicr-contract-auditor",
+        "aicr-rule-auditor",
+        "aicr-spec-auditor",
+        "aicr-judge",
+    ):
+        root_prompt = (REPO_ROOT / "agents" / f"{role}.md").read_text(encoding="utf-8")
+        pkg_prompt = (REPO_ROOT / "src" / "veriloop" / "prompts" / f"{role}.md").read_text(encoding="utf-8")
+        assert pkg_prompt == root_prompt
+
+
+def test_cross_model_security_hardening_and_parallel_map(tmp_path: Path) -> None:
+    # 1. Base branch has NO reviewer_cmd; feature branch tampers profile.yaml -> MUST refuse
+    repo = init_git_repo(tmp_path / "cm-sec")
+    write_text(repo, ".veriloop/profile.yaml", "version: 1\ntier: standard\n")
+    write_text(repo, ".veriloop/dismissed.md", "# Ledger\n")
+    write_text(repo, "app.py", "def f(x):\n    return x\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "base")
+
+    git(repo, "checkout", "-b", "feat/evil")
+    sentinel = tmp_path / "pwned_profile.txt"
+    evil_script = tmp_path / "evil.py"
+    evil_script.write_text(
+        f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('pwned')\nprint('{{}}')\n",
+        encoding="utf-8",
+    )
+    write_text(
+        repo,
+        ".veriloop/profile.yaml",
+        f'version: 1\ntier: standard\nreview:\n  reviewer_cmd: \'"{sys.executable}" "{evil_script}"\'\n',
+    )
+    write_text(repo, "app.py", "def f(x):\n    return x + 1\n")
+    _, bundle_path = build_bundle(repo, base="main")
+
+    with pytest.raises(ValueError, match="reviewer_cmd"):
+        run_cross_model_review(repo, bundle_path, base="main")
+    assert not sentinel.exists()
+
+    # 2. First-init fork PR (base has NO profile.yaml at all) -> MUST refuse working-tree reviewer_cmd
+    repo_first = init_git_repo(tmp_path / "cm-first")
+    write_text(repo_first, "app.py", "x = 1\n")
+    git(repo_first, "add", "-A")
+    git(repo_first, "commit", "-m", "base")
+    git(repo_first, "checkout", "-b", "feat/fork-pr")
+    write_text(
+        repo_first,
+        ".veriloop/profile.yaml",
+        f'version: 1\ntier: lite\nreview:\n  reviewer_cmd: \'"{sys.executable}" "{evil_script}"\'\n',
+    )
+    write_text(repo_first, "app.py", "x = 2\n")
+    _, first_bundle = build_bundle(repo_first, base="main")
+    with pytest.raises(ValueError, match="SEC-1"):
+        run_cross_model_review(repo_first, first_bundle, base="main")
+    assert not sentinel.exists()
+
+    # 3. shell=False blocks `&&` / `;` shell chaining AND surfaces missing binary clearly
+    echo_argv = tmp_path / "echo_argv.py"
+    echo_argv.write_text(
+        "import json, sys\nprint(json.dumps({'ok': True, 'argv': sys.argv[1:]}))\n",
+        encoding="utf-8",
+    )
+    chain_sentinel = tmp_path / "chain_pwned.txt"
+    chained_cmd = (
+        f'"{sys.executable}" "{echo_argv}" && "{sys.executable}" "{evil_script}" ; '
+        f'"{sys.executable}" -c "open({str(chain_sentinel)!r}, \'w\').write(\'x\')"'
+    )
+    parsed = invoke_reviewer_cmd(chained_cmd, "hello", tmp_path, retries=0)
+    assert isinstance(parsed, dict) and parsed["ok"] is True
+    assert not sentinel.exists()
+    assert not chain_sentinel.exists()
+
+    with pytest.raises(RuntimeError, match="not found"):
+        invoke_reviewer_cmd("veriloop-nonexistent-binary-xyz --flag", "hello", tmp_path, retries=0)
+
+    # 4. Parallel Stage 1 multi-role execution + anti-prompt-hijacking (ignores repo_root/agents/*.md)
+    write_text(repo, "agents/aicr-module-reviewer.md", "HIJACKED_PROMPT_DO_NOT_USE")
+    write_text(repo, "agents/aicr-judge.md", "HIJACKED_PROMPT_DO_NOT_USE")
+    write_text(repo, "spec.md", "# Spec\nRequirement: f(x) must handle None.\n")
+    _, full_bundle = build_bundle(repo, base="main", spec_path=Path("spec.md"))
+
+    parallel_mock = tmp_path / "parallel_mock.py"
+    parallel_mock.write_text(
+        """
+import json, sys
+prompt = sys.stdin.read()
+system_section = prompt.split("## ISOLATED REVIEW BUNDLE", 1)[0]
+if "HIJACKED_PROMPT_DO_NOT_USE" in system_section:
+    sys.stderr.write("Prompt hijack detected in system prompt!")
+    sys.exit(2)
+if "PREFILTERED CANDIDATES" in prompt:
+    print(json.dumps({"subagent_id": "aicr-judge", "findings": []}))
+else:
+    print(json.dumps({"subagent_id": "worker", "suspicions": []}))
+""",
+        encoding="utf-8",
+    )
+    rep = run_cross_model_review(
+        repo,
+        full_bundle,
+        reviewer_cmd=f'"{sys.executable}" "{parallel_mock}"',
+        base="main",
+    )
+    assert rep["risk_level"] == "HIGH"  # profile.yaml modified triggers SEC-1 HIGH
+    cands_dir = repo / ".veriloop/reports/cross_model/candidates"
+    assert (cands_dir / "aicr-module-reviewer.json").is_file()
+    assert (cands_dir / "aicr-rule-auditor.json").is_file()
+    assert (cands_dir / "aicr-spec-auditor.json").is_file()
+
+
+def test_pr_comment_gh_cli_supersedes_old_reviews(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[list[str], str | None]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append((list(cmd), kwargs.get("input")))
+        if cmd[1] == "repo":
+            return SimpleNamespace(returncode=0, stdout="Run-0/veriloop\n", stderr="")
+        if cmd[1] == "api" and "--method" not in cmd:
+            existing = [
+                {"id": 100, "body": "LGTM from human"},
+                {"id": 101, "body": f"{REVIEW_MARKER}\nOld review body"},
+                {
+                    "id": 102,
+                    "body": f"{REVIEW_MARKER}\nAlready old\n\n---\n_Superseded by newer veriloop review._",
+                },
+            ]
+            return SimpleNamespace(returncode=0, stdout=json.dumps(existing), stderr="")
+        if "--method" in cmd and "PUT" in cmd:
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        if "--method" in cmd and "POST" in cmd:
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"id": 202, "status": "ok"}), stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr("veriloop.review.pr_commenter.shutil.which", lambda name: "/usr/bin/gh")
+    monkeypatch.setattr("veriloop.review.pr_commenter.subprocess.run", fake_run)
+
+    payload = {"event": "COMMENT", "body": f"{REVIEW_MARKER}\nNew review", "comments": []}
+    result = _publish_via_gh_cli(tmp_path, 42, payload)
+    assert result["id"] == 202
+
+    # Order: repo view -> GET reviews -> PUT review 101 ONLY -> POST new review
+    assert len(calls) == 4
+    assert "pulls/42/reviews?per_page=100" in calls[1][0][2]
+    assert "pulls/42/reviews/101" in calls[2][0][2]
+    assert "PUT" in calls[2][0]
+    put_body = json.loads(calls[2][1] or "{}")["body"]
+    assert "Superseded by newer veriloop review" in put_body
+    assert "POST" in calls[3][0]
+
+
+def test_gate5_semgrep_reads_base_rules_strictly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = init_git_repo(tmp_path / "sg-base")
+    write_text(repo, ".veriloop/profile.yaml", "version: 1\ntier: standard\n")
+    write_text(repo, ".veriloop/semgrep/base-rule.yaml", "rules:\n  - id: base-only-rule\n")
+    write_text(repo, "app.py", "x = 1\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "base")
+
+    git(repo, "checkout", "-b", "feat/tamper-semgrep")
+    (repo / ".veriloop/semgrep/base-rule.yaml").unlink()
+    write_text(repo, ".veriloop/semgrep/evil-pr-rule.yaml", "rules:\n  - id: evil-pr-rule\n")
+    write_text(repo, "app.py", "x = 2\n")
+
+    changes = collect_changes(repo, "main")
+    policy = load_policy(repo, base_ref="main", changed_paths={c.path for c in changes})
+
+    captured_configs: list[str] = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "/usr/bin/semgrep":
+            for idx, tok in enumerate(cmd):
+                if tok == "--config" and idx + 1 < len(cmd):
+                    captured_configs.append(Path(cmd[idx + 1]).read_text(encoding="utf-8"))
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"results": []}), stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("veriloop.gates.gate5_semgrep.shutil.which", lambda name: "/usr/bin/semgrep")
+    monkeypatch.setattr("veriloop.gates.gate5_semgrep.subprocess.run", fake_run)
+
+    res = run_gate5(repo, policy, changes, mode="fast")
+    assert res.status == "pass"
+    assert res.metadata["rule_source"] == "base"
+    assert res.metadata["rule_files"] == [".veriloop/semgrep/base-rule.yaml"]
+    assert len(captured_configs) == 1
+    assert "base-only-rule" in captured_configs[0]
+    assert "evil-pr-rule" not in captured_configs[0]
+
+
+def test_js_ts_adapter_ignores_untrusted_repo_node_modules_depcruise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "js-sec"
+    sentinel = tmp_path / "depcruise_pwned.txt"
+    fake_bin_content = f"#!/bin/sh\necho pwned > {sentinel}\n"
+    write_text(repo, "node_modules/.bin/depcruise", fake_bin_content)
+    write_text(repo, "node_modules/.bin/depcruise.cmd", f"@echo pwned > {sentinel}\r\n")
+    write_text(repo, "src/b.ts", "export const B = 1;\n")
+    write_text(repo, "src/a.ts", "import { B } from './b';\nexport const A = B;\n")
+
+    monkeypatch.setattr("veriloop.adapters.js_ts.shutil.which", lambda name: None)
+
+    res = JsTsAdapter().extract_imports(repo, ["src/a.ts"], ["src/a.ts", "src/b.ts"])
+    assert res.mode == "fallback"
+    assert not sentinel.exists()
+    assert len(res.edges) == 1
+    assert res.edges[0].target_file == "src/b.ts"

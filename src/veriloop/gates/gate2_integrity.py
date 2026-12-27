@@ -14,13 +14,16 @@ from veriloop.config import (
 from veriloop.gates.base import Finding, GateResult
 from veriloop.git_utils import (
     DiffFile,
-    get_ci_pr_metadata_texts,
+    get_ci_pr_labels,
+    get_ci_pr_text_fields,
     get_commit_messages,
     get_dirty_paths,
 )
 
-_ARCH_TAGS = ("[arch-change]", "[guardrail-update]", "arch-change", "guardrail-update")
-_TEST_UPDATE_TAGS = ("[test-update]", "test-update")
+_ARCH_BRACKET_TAGS = ("[arch-change]", "[guardrail-update]")
+_ARCH_PR_LABELS = frozenset({"arch-change", "guardrail-update", "[arch-change]", "[guardrail-update]"})
+_TEST_BRACKET_TAGS = ("[test-update]",)
+_TEST_PR_LABELS = frozenset({"test-update", "[test-update]"})
 
 _ASSERTION_RE = re.compile(
     r"(?:\bassert\b|\bassertEqual\b|\bassertNotEqual\b|\bassertTrue\b|\bassertFalse\b|"
@@ -77,11 +80,12 @@ def run_gate2(
     gate_name = "gate-2-integrity"
     findings: list[Finding] = []
 
-    commit_and_pr_texts = get_commit_messages(repo_root, base_ref) + get_ci_pr_metadata_texts()
+    text_sources = get_commit_messages(repo_root, base_ref) + get_ci_pr_text_fields()
+    pr_labels_lower = {lbl.strip().lower() for lbl in get_ci_pr_labels()}
     dirty_paths = get_dirty_paths(repo_root)
 
-    has_arch_tag = _has_tag(commit_and_pr_texts, _ARCH_TAGS)
-    has_test_tag = _has_tag(commit_and_pr_texts, _TEST_UPDATE_TAGS)
+    has_arch_tag = _has_tag(text_sources, _ARCH_BRACKET_TAGS) or bool(pr_labels_lower & _ARCH_PR_LABELS)
+    has_test_tag = _has_tag(text_sources, _TEST_BRACKET_TAGS) or bool(pr_labels_lower & _TEST_PR_LABELS)
 
     hard_deny = policy.hard_deny_paths
     warn_on_edit = policy.warn_on_edit_paths
@@ -129,7 +133,7 @@ def run_gate2(
                 reason = (
                     "Working tree has uncommitted edits to a protected file (commit intent tags cannot excuse uncommitted edits)."
                     if is_dirty
-                    else "No [arch-change] or [guardrail-update] intent tag found in commit history or PR metadata."
+                    else "No bracketed [arch-change] or [guardrail-update] intent tag found in commits/PR text, nor matching PR label."
                 )
                 findings.append(
                     Finding(
@@ -142,7 +146,8 @@ def run_gate2(
                         remediation_hint=(
                             "Revert edits to protected policy/CI files if unintended. If this change is "
                             "explicitly approved by a human, commit it with `[arch-change]` or "
-                            "`[guardrail-update]` in the commit message (or PR label)."
+                            "`[guardrail-update]` in the commit message (or add the `arch-change` / "
+                            "`guardrail-update` PR label)."
                         ),
                         related_docs=[".veriloop/arch/architecture.yaml"],
                         escalate_to_signoff=True,
@@ -205,7 +210,8 @@ def run_gate2(
                         message=f"Test file '{path}' was deleted without human-approved [test-update] commit/PR tag.",
                         remediation_hint=(
                             "Restore the deleted test file. If removal is genuinely intentional, obtain human "
-                            "confirmation and commit with `[test-update]` in the commit message."
+                            "confirmation and commit with `[test-update]` in the commit message (or add the "
+                            "`test-update` PR label)."
                         ),
                         escalate_to_signoff=True,
                         owners=owners,

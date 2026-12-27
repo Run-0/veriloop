@@ -32,6 +32,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
         print("Updated:")
         for p in res.updated:
             print(f"  ~ {p}")
+        if ".veriloop/profile.yaml" in res.updated:
+            print(
+                "Note [SEC-1]: .veriloop/profile.yaml is a protected policy file; "
+                "commit tier/policy changes with `[guardrail-update]`."
+            )
     if res.skipped:
         print(f"Preserved existing ({len(res.skipped)}): {', '.join(res.skipped)}")
     return 0

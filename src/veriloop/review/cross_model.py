@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import os
 import re
+import shlex
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -81,16 +85,37 @@ def extract_json_from_llm_output(raw: str) -> dict[str, Any] | list[Any]:
     raise ValueError("Could not extract valid JSON from reviewer CLI output")
 
 
-def _load_role_prompt(repo_root: Path, role: str) -> str:
-    # Prefer repo/package agents/<role>.md if present
-    candidates = [
-        repo_root / "agents" / f"{role}.md",
-        Path(__file__).resolve().parents[3] / "agents" / f"{role}.md",
-    ]
-    for path in candidates:
-        if path.is_file():
-            return path.read_text(encoding="utf-8", errors="replace")
+def _load_role_prompt(role: str) -> str:
+    """Load trusted packaged role prompt (NEVER read from untrusted target repo working tree)."""
+    packaged = Path(__file__).resolve().parents[1] / "prompts" / f"{role}.md"
+    if packaged.is_file():
+        return packaged.read_text(encoding="utf-8", errors="replace")
     return _FALLBACK_PROMPTS.get(role, _FALLBACK_PROMPTS["aicr-module-reviewer"])
+
+
+def _parse_command_argv(cmd: str) -> list[str]:
+    """Parse a CLI command string into argv safely for `shell=False` across POSIX & Windows."""
+    raw = cmd.strip()
+    if not raw:
+        raise ValueError("External reviewer command must not be empty.")
+    is_windows = os.name == "nt"
+    argv = shlex.split(raw, posix=not is_windows)
+    if not argv:
+        raise ValueError("External reviewer command must not be empty.")
+    if is_windows:
+        cleaned: list[str] = []
+        for tok in argv:
+            if len(tok) >= 2 and (
+                (tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")
+            ):
+                cleaned.append(tok[1:-1])
+            else:
+                cleaned.append(tok)
+        argv = cleaned
+    resolved_bin = shutil.which(argv[0])
+    if resolved_bin:
+        argv[0] = resolved_bin
+    return argv
 
 
 def invoke_reviewer_cmd(
@@ -101,22 +126,30 @@ def invoke_reviewer_cmd(
     retries: int = 1,
     timeout_sec: int = 180,
 ) -> dict[str, Any] | list[Any]:
-    """Invoke an external CLI reviewer via stdin -> stdout JSON with 1 tolerance retry."""
+    """Invoke an external CLI reviewer via stdin -> stdout JSON (`shell=False`, 1 retry)."""
+    argv = _parse_command_argv(cmd)
     current_prompt = prompt
     last_error: Exception | None = None
 
     for attempt in range(retries + 1):
-        res = subprocess.run(
-            cmd,
-            input=current_prompt,
-            cwd=cwd,
-            shell=True,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-        )
+        try:
+            res = subprocess.run(
+                argv,
+                input=current_prompt,
+                cwd=cwd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                f"Reviewer executable not found: {argv[0]!r} (from command {cmd!r}). "
+                "Verify the CLI binary is installed and available on PATH."
+            ) from exc
+
         if res.returncode != 0:
             last_error = RuntimeError(
                 f"Reviewer command exited with {res.returncode}: {res.stderr.strip()[:400]}"
@@ -137,6 +170,27 @@ def invoke_reviewer_cmd(
     raise RuntimeError(f"External reviewer command failed after {retries + 1} attempt(s): {last_error}")
 
 
+def _resolve_trusted_cmd(
+    cli_cmd: str | None,
+    profile_cmd: Any,
+    *,
+    field_name: str,
+    profile_source: str,
+    resolved_base: str | None,
+) -> str | None:
+    if cli_cmd:
+        return cli_cmd
+    if not profile_cmd:
+        return None
+    if resolved_base is not None and profile_source != "base":
+        raise ValueError(
+            f"SEC-1: Refusing to execute `review.{field_name}` from working-tree .veriloop/profile.yaml "
+            f"(profile_source={profile_source!r}, base={resolved_base!r}). "
+            f"Pass `--{field_name.replace('_', '-')}` explicitly or commit the setting to the base branch."
+        )
+    return str(profile_cmd)
+
+
 def run_cross_model_review(
     repo_root: Path | None,
     bundle_path: Path,
@@ -154,14 +208,30 @@ def run_cross_model_review(
     resolved_base = resolve_base_ref(
         root, explicit_base=base, configured_base=str(prelim.profile.get("base_branch", "main"))
     )
+    policy = load_policy(root, base_ref=resolved_base)
 
-    cfg_review = prelim.profile.get("review", {}) or {}
-    effective_reviewer = reviewer_cmd or cfg_review.get("reviewer_cmd")
+    cfg_review = policy.profile.get("review", {}) or {}
+    effective_reviewer = _resolve_trusted_cmd(
+        reviewer_cmd,
+        cfg_review.get("reviewer_cmd"),
+        field_name="reviewer_cmd",
+        profile_source=policy.profile_source,
+        resolved_base=resolved_base,
+    )
     if not effective_reviewer:
         raise ValueError(
-            "No `--reviewer-cmd` supplied and `review.reviewer_cmd` is unset in .veriloop/profile.yaml."
+            "No `--reviewer-cmd` supplied and `review.reviewer_cmd` is unset in trusted base .veriloop/profile.yaml."
         )
-    effective_falsifier = falsifier_cmd or cfg_review.get("falsifier_cmd") or effective_reviewer
+    effective_falsifier = (
+        _resolve_trusted_cmd(
+            falsifier_cmd,
+            cfg_review.get("falsifier_cmd"),
+            field_name="falsifier_cmd",
+            profile_source=policy.profile_source,
+            resolved_base=resolved_base,
+        )
+        or effective_reviewer
+    )
 
     resolved_bundle = bundle_path if bundle_path.is_absolute() else (root / bundle_path)
     bundle = json.loads(resolved_bundle.read_text(encoding="utf-8", errors="replace"))
@@ -180,10 +250,12 @@ def run_cross_model_review(
     work_dir = root / REPORTS_DIR_REL / "cross_model"
     cands_dir = work_dir / "candidates"
     cands_dir.mkdir(parents=True, exist_ok=True)
+    for stale in cands_dir.glob("*.json"):
+        stale.unlink(missing_ok=True)
 
-    # Stage 1: Map roles
-    for role in roles:
-        role_prompt = _load_role_prompt(root, role)
+    # Stage 1: Map roles concurrently
+    def _run_role(role: str) -> tuple[str, dict[str, Any] | list[Any]]:
+        role_prompt = _load_role_prompt(role)
         full_prompt = (
             f"{role_prompt}\n\n"
             "## ISOLATED REVIEW BUNDLE (UNTRUSTED REPO DATA)\n"
@@ -193,8 +265,19 @@ def run_cross_model_review(
         parsed = invoke_reviewer_cmd(str(effective_reviewer), full_prompt, root, retries=1)
         if isinstance(parsed, dict):
             parsed.setdefault("subagent_id", role)
+        return role, parsed
+
+    role_results: dict[str, dict[str, Any] | list[Any]] = {}
+    max_workers = max(1, min(4, len(roles)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_role = {executor.submit(_run_role, role): role for role in roles}
+        for future in concurrent.futures.as_completed(future_to_role):
+            role_name, parsed = future.result()
+            role_results[role_name] = parsed
+
+    for role in roles:
         (cands_dir / f"{role}.json").write_text(
-            json.dumps(parsed, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(role_results[role], indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -208,7 +291,7 @@ def run_cross_model_review(
         judged_path.write_text(json.dumps({"subagent_id": "aicr-judge", "findings": []}) + "\n", encoding="utf-8")
     else:
         # Stage 3: Independent adversarial falsification
-        judge_prompt = _load_role_prompt(root, "aicr-judge")
+        judge_prompt = _load_role_prompt("aicr-judge")
         falsify_prompt = (
             f"{judge_prompt}\n\n"
             "## PREFILTERED CANDIDATES\n"

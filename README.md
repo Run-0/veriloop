@@ -18,7 +18,8 @@ flowchart LR
 ## 30-Second Quickstart
 
 ```bash
-pipx install veriloop           # or: pip install veriloop
+pipx install git+https://github.com/Run-0/veriloop.git   # or: pip install git+https://github.com/Run-0/veriloop.git
+# (Once published to PyPI: pipx install veriloop)
 veriloop init                   # defaults to `lite` (3 files, zero hand-written config)
 veriloop check --fast           # run deterministic guardrails (<10s)
 ```
@@ -48,7 +49,7 @@ veriloop init --tier standard --with-claude --with-hook
 
 ## 6 Hardening Guarantees
 
-1. **`SEC-1` Base-Branch Policy Reading**: `.veriloop/dismissed.md`, `_index.yaml`, and `architecture.yaml` are protected (`hard_deny_silent_edit`) with **no CLI bypass flag** and are read strictly from `<base>` via `git show <base>:...` — preventing self-exempting diffs.
+1. **`SEC-1` Base-Branch Policy Reading**: `.veriloop/profile.yaml`, `dismissed.md`, `_index.yaml`, `architecture.yaml`, `semgrep/**`, and `.github/workflows/**` are protected (`hard_deny_silent_edit`) with **no CLI bypass flag**; policy configs, `pitfalls/`, `adr/`, and Semgrep rules are read strictly from `<base>` via Git — preventing self-exempting diffs and working-tree command injection.
 2. **`ISO-2` Isolated Adversarial Falsification**: `veriloop bundle` isolates review context (including unchanged cross-layer peer files); `veriloop synthesize --stage prefilter` deterministically validates real file/line existence, deduplicates, and filters against base `dismissed.md` before handing off to a fresh read-only `aicr-judge` (or `--reviewer-cmd` cross-model CLI).
 3. **`SPEC-3` Specification Compliance**: Pass `--spec <file>` (or PR body) to audit missing requirements, wrong error behavior, and fake/stub implementations via `aicr-spec-auditor`.
 4. **`RUN-4` Smart Test Integrity + Runtime Signal**: Hard-blocks `.skip` / deleted tests (`ERROR`), distinguishes parametrized test refactors & assertion weakening (`WARNING`), and captures `--test-cmd` results in `guardrail-latest.json`.
@@ -69,20 +70,22 @@ veriloop bundle --base main --spec spec.md
 Sample terminal output:
 
 ```text
-veriloop check (fast) | tier=standard | policy=base:main (a1b2c3d4) | changed=4 file(s)
+veriloop check (fast) | tier=standard | policy=base:main (3d104f25) | changed=4 file(s)
 WARNING [SEC-1]: Policy file modified in current diff (.veriloop/dismissed.md); review executed against base policy.
 ------------------------------------------------------------------------
-[FAIL   ] gate-1-architecture: Checked module boundaries & cycles (python_ast(ast)): 1 error(s), 0 warning(s).
+[FAIL   ] gate-1-architecture: Checked module boundaries & cycles (python_ast(ast), js_ts(fallback)): 1 error(s), 0 warning(s).
   - [ERROR] arch:no-domain-to-infrastructure @ backend/domain/badge.py:8
       Module 'domain' must not import from 'infrastructure' (from backend.infrastructure.db import get_session -> backend/infrastructure/db.py).
 [FAIL   ] gate-2-integrity: Checked protected paths & test integrity: 2 error(s), 0 warning(s).
   - [ERROR] integrity:protected-path-edit @ .veriloop/dismissed.md:1
   - [ERROR] integrity:forbidden-skip-marker @ tests/test_badge.py:16
-[PASS   ] gate-3-scope: 4 file(s), +30/-9 lines, 4 module(s), 0 new dep(s).
+[WARN   ] gate-3-scope: 4 file(s), +23/-6 lines, 4 module(s), 0 new dep(s).
+  - [WARNING] scope:cross-module-spread @ .:1
 [WARN   ] gate-4-contract: Monitored 1 contract group(s): 1 triggered.
-  - [WARNING] contract:cross-layer-drift @ backend/application/badge_service.py:8
+  - [WARNING] contract:cross-layer-drift @ backend/application/badge_service.py:1
+[SKIPPED] gate-5-semgrep: Skipped (no custom Semgrep rules found under .veriloop/semgrep/).
 ------------------------------------------------------------------------
-Result: 3 error(s), 1 warning(s) | exit_code=1
+Result: 3 error(s), 2 warning(s) | exit_code=1
 ```
 
 ## Cross-Model Read-Only Review (Optional)
