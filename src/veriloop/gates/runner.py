@@ -14,6 +14,7 @@ from veriloop.gates.gate1_arch import run_gate1
 from veriloop.gates.gate2_integrity import run_gate2
 from veriloop.gates.gate3_scope import run_gate3
 from veriloop.gates.gate4_contract import run_gate4
+from veriloop.gates.gate5_semgrep import run_gate5
 from veriloop.git_utils import (
     collect_changes,
     find_repo_root,
@@ -74,11 +75,7 @@ def run_check(
     g2 = run_gate2(root, policy, changes, base_ref=resolved_base)
     g3 = run_gate3(root, policy, changes, base_ref=resolved_base)
     g4, contract_pairs = run_gate4(root, policy, changes, all_files=all_files)
-    g5 = GateResult(
-        gate="gate-5-semgrep",
-        status="skipped",
-        summary="Skipped (Semgrep runner activates in Phase 2 when .veriloop/semgrep/*.yaml rules exist).",
-    )
+    g5 = run_gate5(root, policy, changes, mode=mode)
 
     test_summary = _run_test_command(root, test_cmd) if test_cmd else None
 

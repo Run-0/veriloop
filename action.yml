@@ -1,0 +1,138 @@
+name: "Veriloop Guardrails & Review"
+description: "Zero-secret deterministic architectural guardrails (Gates 1-5) with optional isolated cross-model AI review."
+author: "Veriloop Contributors"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  mode:
+    description: "Check mode: 'fast' or 'full'"
+    required: false
+    default: "full"
+  base:
+    description: "Base Git ref (defaults to origin/<pr base_ref> or profile base_branch)"
+    required: false
+    default: ""
+  test-cmd:
+    description: "Optional test suite command to record in guardrail-latest.json"
+    required: false
+    default: ""
+  sarif:
+    description: "Optional SARIF 2.1.0 output file path"
+    required: false
+    default: ".veriloop/reports/guardrail.sarif"
+  python-version:
+    description: "Python version to install veriloop with"
+    required: false
+    default: "3.12"
+  reviewer-cmd:
+    description: "Optional read-only cross-model CLI command (opt-in AI review; zero secrets needed if omitted)"
+    required: false
+    default: ""
+  falsifier-cmd:
+    description: "Optional dedicated falsifier CLI command (defaults to reviewer-cmd)"
+    required: false
+    default: ""
+  spec:
+    description: "Optional requirement specification file for SPEC-3 compliance audit"
+    required: false
+    default: ""
+  post-pr-comments:
+    description: "Post PR inline comments when reviewer-cmd is enabled ('true' or 'false')"
+    required: false
+    default: "false"
+  pr-comment-mode:
+    description: "GitHub Review event mode: 'comment' or 'request-changes'"
+    required: false
+    default: "comment"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install veriloop
+      shell: bash
+      run: python -m pip install --no-cache-dir "${{ github.action_path }}"
+
+    - name: Run deterministic guardrails
+      shell: bash
+      env:
+        VL_MODE: ${{ inputs.mode }}
+        VL_BASE: ${{ inputs.base }}
+        VL_TEST_CMD: ${{ inputs.test-cmd }}
+        VL_SARIF: ${{ inputs.sarif }}
+        GH_BASE_REF: ${{ github.base_ref }}
+      run: |
+        set -euo pipefail
+        ARGS=("check")
+        if [ "$VL_MODE" = "fast" ]; then
+          ARGS+=("--fast")
+        else
+          ARGS+=("--full")
+        fi
+        EFFECTIVE_BASE="$VL_BASE"
+        if [ -z "$EFFECTIVE_BASE" ] && [ -n "$GH_BASE_REF" ]; then
+          EFFECTIVE_BASE="origin/$GH_BASE_REF"
+        fi
+        if [ -n "$EFFECTIVE_BASE" ]; then
+          ARGS+=("--base" "$EFFECTIVE_BASE")
+        fi
+        if [ -n "$VL_TEST_CMD" ]; then
+          ARGS+=("--test-cmd" "$VL_TEST_CMD")
+        fi
+        if [ -n "$VL_SARIF" ]; then
+          ARGS+=("--sarif" "$VL_SARIF")
+        fi
+        set +e
+        veriloop "${ARGS[@]}" | tee /tmp/veriloop-check.log
+        RC=${PIPESTATUS[0]}
+        set -e
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          {
+            echo "## Veriloop Guardrails ($VL_MODE)"
+            echo '```text'
+            cat /tmp/veriloop-check.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$RC"
+
+    - name: Optional cross-model AI review
+      if: inputs.reviewer-cmd != ''
+      shell: bash
+      env:
+        VL_BASE: ${{ inputs.base }}
+        VL_SPEC: ${{ inputs.spec }}
+        VL_REVIEWER_CMD: ${{ inputs.reviewer-cmd }}
+        VL_FALSIFIER_CMD: ${{ inputs.falsifier-cmd }}
+        VL_POST_PR: ${{ inputs.post-pr-comments }}
+        VL_PR_MODE: ${{ inputs.pr-comment-mode }}
+        GH_BASE_REF: ${{ github.base_ref }}
+        PR_NUM: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+        EFFECTIVE_BASE="$VL_BASE"
+        if [ -z "$EFFECTIVE_BASE" ] && [ -n "$GH_BASE_REF" ]; then
+          EFFECTIVE_BASE="origin/$GH_BASE_REF"
+        fi
+        BUNDLE_ARGS=("bundle" "--out" ".veriloop/reports/review-bundle.json")
+        [ -n "$EFFECTIVE_BASE" ] && BUNDLE_ARGS+=("--base" "$EFFECTIVE_BASE")
+        [ -n "$VL_SPEC" ] && BUNDLE_ARGS+=("--spec" "$VL_SPEC")
+        veriloop "${BUNDLE_ARGS[@]}"
+
+        REV_ARGS=("review" "--bundle" ".veriloop/reports/review-bundle.json" "--reviewer-cmd" "$VL_REVIEWER_CMD" "--md" ".veriloop/reports/aicr-latest.md" "--out" ".veriloop/reports/aicr-latest.json")
+        [ -n "$VL_FALSIFIER_CMD" ] && REV_ARGS+=("--falsifier-cmd" "$VL_FALSIFIER_CMD")
+        [ -n "$EFFECTIVE_BASE" ] && REV_ARGS+=("--base" "$EFFECTIVE_BASE")
+        veriloop "${REV_ARGS[@]}"
+
+        if [ "$VL_POST_PR" = "true" ] && [ -n "$PR_NUM" ]; then
+          PR_ARGS=("pr-comment" "--pr" "$PR_NUM" "--report" ".veriloop/reports/aicr-latest.json" "--mode" "$VL_PR_MODE")
+          [ -n "$EFFECTIVE_BASE" ] && PR_ARGS+=("--base" "$EFFECTIVE_BASE")
+          veriloop "${PR_ARGS[@]}"
+        fi

@@ -108,11 +108,17 @@ def test_a(n):
     assert any(f.rule_id == "integrity:parametrized-test-refactor" and f.level == "WARNING" for f in g2_1.findings)
 
     # Assertion weakening + forbidden skip marker -> WARNING + ERROR
+    # Also verify `sys.exit(0)` does NOT falsely trigger `xit(`
     write_text(
         repo,
         "tests/test_app.py",
         """
+import sys
 import pytest
+
+def helper():
+    if False:
+        sys.exit(0)
 
 @pytest.mark.skip(reason="broken")
 def test_a():
@@ -121,6 +127,9 @@ def test_a():
     )
     rep2 = run_check(repo, mode="fast", base="main", write_default_report=False)
     g2_2 = next(g for g in rep2.gates if g.gate == "gate-2-integrity")
+    skip_findings = [f for f in g2_2.findings if f.rule_id == "integrity:forbidden-skip-marker"]
+    assert len(skip_findings) == 1
+    assert "@pytest.mark.skip" in skip_findings[0].message
     rule_ids = {f.rule_id: f.level for f in g2_2.findings}
     assert rule_ids["integrity:forbidden-skip-marker"] == "ERROR"
     assert rule_ids["integrity:assertion-weakening"] == "WARNING"

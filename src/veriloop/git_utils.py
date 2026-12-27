@@ -330,7 +330,10 @@ def collect_changes(
         if res.returncode == 0:
             diff_text = res.stdout
 
-    files = parse_unified_diff(diff_text)
+    files = [
+        f for f in parse_unified_diff(diff_text)
+        if not f.path.startswith(".veriloop/reports/")
+    ]
     seen = {f.path for f in files}
 
     if include_untracked:

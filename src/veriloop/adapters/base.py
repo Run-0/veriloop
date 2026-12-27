@@ -55,9 +55,16 @@ def register_adapter(adapter: LanguageAdapter) -> None:
 
 def get_registered_adapters() -> list[LanguageAdapter]:
     """Return built-in plus registered custom adapters."""
+    from veriloop.adapters.go_list import GoListAdapter
+    from veriloop.adapters.java_kotlin import JavaKotlinAdapter
     from veriloop.adapters.js_ts import JsTsAdapter
     from veriloop.adapters.python_ast import PythonAstAdapter
 
-    adapters: list[LanguageAdapter] = [PythonAstAdapter(), JsTsAdapter()]
+    adapters: list[LanguageAdapter] = [
+        PythonAstAdapter(),
+        JsTsAdapter(),
+        GoListAdapter(),
+        JavaKotlinAdapter(),
+    ]
     adapters.extend(_CUSTOM_ADAPTERS)
     return adapters

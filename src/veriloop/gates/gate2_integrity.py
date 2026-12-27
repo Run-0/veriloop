@@ -57,6 +57,15 @@ def _is_pure_comment_line(line: str, marker: str) -> bool:
     return stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*") or stripped.startswith("#")
 
 
+def _matches_skip_marker(line_text: str, marker: str) -> bool:
+    """Match a skip marker safely (word-boundary prefix for identifier markers like `xit(`)."""
+    if not marker:
+        return False
+    if marker[0].isalnum() or marker[0] == "_":
+        return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(marker)}", line_text))
+    return marker in line_text
+
+
 def run_gate2(
     repo_root: Path,
     policy: PolicyBundle,
@@ -80,8 +89,10 @@ def run_gate2(
     test_cfg = (policy.architecture or {}).get("test_integrity", {}) or {}
     test_enabled = bool(test_cfg.get("enabled", True))
     test_globs = [str(g) for g in test_cfg.get("test_globs", [])] or list(DEFAULT_TEST_GLOBS)
-    skip_markers = [str(m) for m in test_cfg.get("forbid_skip_markers", [])] or list(
-        DEFAULT_FORBID_SKIP_MARKERS
+    skip_markers = sorted(
+        [str(m) for m in test_cfg.get("forbid_skip_markers", [])] or list(DEFAULT_FORBID_SKIP_MARKERS),
+        key=len,
+        reverse=True,
     )
     max_escape_hatches = int(test_cfg.get("max_escape_hatch_additions", 2))
 
@@ -205,7 +216,7 @@ def run_gate2(
         # Hard ERROR on forbidden skip markers added in test files
         for lineno, line_text in diff_file.added_lines:
             for marker in skip_markers:
-                if marker in line_text and not _is_pure_comment_line(line_text, marker):
+                if _matches_skip_marker(line_text, marker) and not _is_pure_comment_line(line_text, marker):
                     findings.append(
                         Finding(
                             gate=gate_name,

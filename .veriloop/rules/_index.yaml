@@ -1,0 +1,7 @@
+version: 1
+scopes:
+  - id: hooks-and-manifests
+    paths: ["hooks.json", "plugin.json", ".claude-plugin/plugin.json", "src/veriloop/hooks_cmd.py"]
+    rule_files:
+      - ".veriloop/rules/cross-layer-contracts.md"
+    pitfall_tags: ["hooks", "protojson", "windows"]

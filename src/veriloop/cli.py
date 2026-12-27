@@ -132,6 +132,46 @@ def _cmd_state(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_review(args: argparse.Namespace) -> int:
+    from veriloop.review.cross_model import run_cross_model_review
+
+    report = run_cross_model_review(
+        Path(args.path) if args.path else None,
+        Path(args.bundle),
+        reviewer_cmd=args.reviewer_cmd,
+        falsifier_cmd=args.falsifier_cmd,
+        base=args.base,
+        md_path=Path(args.md) if args.md else None,
+        sarif_path=Path(args.sarif) if args.sarif else None,
+        out_json_path=Path(args.out) if args.out else None,
+    )
+    cov = report["coverage"]
+    print(
+        f"Cross-model review complete | risk={report['risk_level']} | policy={cov['policy_source']} | "
+        f"inline={cov['inline_count']} | collapsible={cov['collapsible_count']} | "
+        f"falsified={cov['falsified_count']} | policy_filtered={cov['policy_filtered_count']}"
+    )
+    return 0
+
+
+def _cmd_pr_comment(args: argparse.Namespace) -> int:
+    from veriloop.review.pr_commenter import publish_pr_review
+
+    result = publish_pr_review(
+        Path(args.path) if args.path else None,
+        args.pr,
+        Path(args.report),
+        base=args.base,
+        mode=args.mode,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"Published PR #{args.pr} review ({result.get('html_url') or result.get('status', 'ok')})")
+    return 0
+
+
 def _cmd_hook(args: argparse.Namespace) -> int:
     from veriloop.hooks_cmd import run_hook
 
@@ -196,6 +236,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_state.add_argument("--record-fix-attempt", action="store_true", help="Increment auto-fix retry counter.")
     p_state.add_argument("--path", default=None, help="Repository path.")
     p_state.set_defaults(func=_cmd_state)
+
+    # review (cross-model CLI mode)
+    p_rev = sub.add_parser("review", help="Run isolated cross-model CLI review from a bundle.")
+    p_rev.add_argument("--bundle", required=True, help="Path to review-bundle.json.")
+    p_rev.add_argument("--reviewer-cmd", default=None, help="External read-only CLI command (stdin->stdout JSON).")
+    p_rev.add_argument("--falsifier-cmd", default=None, help="Optional dedicated falsifier CLI command.")
+    p_rev.add_argument("--base", default=None, help="Base Git ref.")
+    p_rev.add_argument("--md", default=None, help="Output Markdown report path.")
+    p_rev.add_argument("--sarif", default=None, help="Output SARIF 2.1.0 path.")
+    p_rev.add_argument("--out", default=None, help="Output JSON report path.")
+    p_rev.add_argument("--path", default=None, help="Repository path.")
+    p_rev.set_defaults(func=_cmd_review)
+
+    # pr-comment
+    p_pr = sub.add_parser("pr-comment", help="Publish idempotent GitHub PR inline comments (anti-422).")
+    p_pr.add_argument("--pr", type=int, required=True, help="Pull Request number.")
+    p_pr.add_argument("--report", required=True, help="Path to synthesized aicr-latest.json.")
+    p_pr.add_argument("--base", default=None, help="Base Git ref for diff-hunk validation.")
+    p_pr.add_argument("--mode", choices=("comment", "request-changes"), default="comment")
+    p_pr.add_argument("--dry-run", action="store_true", help="Print GitHub API payload without publishing.")
+    p_pr.add_argument("--path", default=None, help="Repository path.")
+    p_pr.set_defaults(func=_cmd_pr_comment)
 
     # hook
     p_hook = sub.add_parser("hook", help="Antigravity lifecycle hook handler (fast stdlib path).")
