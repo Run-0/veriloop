@@ -4,15 +4,27 @@ All notable changes to `veriloop` are documented in this file.
 
 ## [0.1.1] - 2026-12-28
 
+### Security
+- **Path Traversal Hardening in Synthesizer (`synthesizer.py`)**: `_read_file_lines_safe()` now rejects empty paths, absolute POSIX/Windows paths, Windows drive prefixes, `..` traversal, and symlinks resolving outside `repo_root` via `.resolve()` + `is_relative_to()`, preventing untrusted LLM JSON findings from leaking host files into `verified_source_snippet`.
+
 ### Fixed
 - **Fail-Fast `--base` Resolution (`git_utils.py`, `cli.py`)**: Explicit `--base <ref>` flags now raise `BaseRefNotFoundError` (exit code `2`) with actionable fetch guidance instead of silently falling back to `HEAD` (`0 file(s)` false green in shallow clones or typos).
 - **PR Three-Dot `merge-base` Diff Semantics (`git_utils.py`)**: `collect_changes()` now computes `git merge-base <base> HEAD` so commits merged into `<base>` by teammates after branching are no longer flagged as reverse edits in Gate 2/3/4 or misaligned in `pr-comment`, while `SEC-1` policy loading continues reading strictly from the latest `<base>`.
-- **GitHub Composite Action (`action.yml`)**: Auto-fetches `origin/<base_ref>` on shallow checkouts, adds `github-token` input (default `${{ github.token }}`) so `post-pr-comments: "true"` works out of the box, adds opt-in `upload-sarif` (`codeql-action/upload-sarif@v3`), and writes logs under `${RUNNER_TEMP:-/tmp}` for Windows runner safety.
+- **Non-ASCII / Chinese Path Support & Windows UTF-8 Safety (`git_utils.py`, `cli.py`, `action.yml`)**: `run_git()` now passes `-c core.quotepath=false` so non-ASCII filenames are never octal-escaped; `cli.py` reconfigures stdio to UTF-8 and `action.yml` sets `PYTHONUTF8: "1"` to prevent `UnicodeEncodeError` on Windows runners.
+- **GitHub Code Scanning SARIF Location Fallback (`gates/base.py`, `synthesizer.py`)**: Repository-level findings with `file="."` now resolve to a valid repository-relative file (`changed_files[0]`, falling back to `.veriloop/profile.yaml`) instead of emitting `"uri": "."`.
+- **`--test-cmd` Timeout Guard (`gates/runner.py`, `cli.py`, `config.py`)**: Added bounded timeout execution (default `600s`, configurable via `--test-timeout`, `VERILOOP_TEST_TIMEOUT`, or `loop.test_cmd_timeout_sec`) returning structured exit code `124` on `TimeoutExpired`.
+- **GitHub Enterprise Server (GHES) URL Support (`pr_commenter.py`)**: Replaced hardcoded `github.com` and `api.github.com` hosts with `GITHUB_SERVER_URL` and `GITHUB_API_URL` environment fallbacks.
+- **Unix `file://` URI Rendering (`synthesizer.py`)**: Switched Markdown report location links to `Path.resolve().as_uri()`, eliminating the extra leading slash (`file:////...`) on POSIX hosts.
 - **Gate 1 Fast-Mode Cycle Detection (`gate1_arch.py`)**: Tracks all import edges per `(src_module, dst_module)` pair so cycles introduced via a second file in an existing module are reliably caught in `--fast` mode.
 
 ### Changed
+- **GitHub Marketplace-Ready Composite Action (`action.yml`, `.github/workflows/ci.yml`, templates)**:
+  - Upgraded GitHub Actions dependencies to Node 24 releases (`actions/checkout@v6`, `actions/setup-python@v6`, `github/codeql-action/upload-sarif@v4`).
+  - Isolated `veriloop` installation inside `${RUNNER_TEMP:-/tmp}/veriloop-venv` with `actions/setup-python@v6` `update-environment: false`, avoiding global `PATH`/dependency pollution and PEP 668 errors.
+  - Added auto-fetch of `origin/<base_ref>` on shallow clones, `github-token` (default `${{ github.token }}`), opt-in `upload-sarif`, opt-in `continue-on-guardrail-fail`, and `outputs` (`exit-code`, `sarif-path`, `report-path`).
+  - Added `action-smoke` CI matrix job (`ubuntu-latest` + `windows-latest`) validating `uses: ./`, outputs, SARIF validity, and `PATH` isolation.
 - **PEP 639 Packaging (`pyproject.toml`)**: Migrated to `license = "MIT"` + `license-files = ["LICENSE"]` (`setuptools>=77.0`), eliminating setuptools deprecation warnings ahead of the 2027-02-18 cutoff, and added isolated wheel build & install smoke tests to CI.
-- **Docs & Community Templates**: Synced `.veriloop/profile.yaml` protection across `AGENTS.md.tpl` and `skills/`, added README status badges, and added GitHub Issue & Pull Request templates.
+- **Marketplace Docs & Community Templates (`README.md`, `README.zh-CN.md`, templates)**: Added full GitHub Action usage examples, permissions, 13-input & 3-output tables, Fork PR security notes, synced `.veriloop/profile.yaml` protection across `AGENTS.md.tpl` and `skills/`, added README badges, and added GitHub Issue & PR templates.
 
 ## [0.1.0] - 2026-12-27
 

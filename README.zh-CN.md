@@ -42,7 +42,7 @@ veriloop init --tier standard --with-claude --with-hook
 | **Antigravity** | 根目录 `plugin.json` + 跨平台 `hooks.json`（`veriloop hook`）+ `rules/AGENTS.md` + `skills/` + `agents/` |
 | **Claude Code** | `.claude-plugin/plugin.json` + `CLAUDE.md` 指针（`veriloop init --with-claude`），复用同一套 `skills/` 与 `agents/` |
 | **Codex CLI / Cursor / Windsurf / Copilot / Gemini CLI** | 统一读取 `AGENTS.md` + 开放 `SKILL.md` 规范技能 + 独立 `veriloop` CLI |
-| **GitHub Actions（零密钥默认模式）** | `uses: Run-0/veriloop@v0.1.1`（`action.yml`，默认零密钥确定性门禁，按需开启 AI 评审与 SARIF 上传） |
+| **GitHub Actions（零密钥默认模式）** | `uses: Run-0/veriloop@v0`（或锁定 `@v0.1.1`；隔离 venv 零污染，默认零密钥确定性门禁，按需开启 SARIF 上传与 AI 评审） |
 
 ## 三档渐进复杂度
 
@@ -92,6 +92,97 @@ WARNING [SEC-1]: Policy file modified in current diff (.veriloop/dismissed.md); 
 ------------------------------------------------------------------------
 Result: 3 error(s), 2 warning(s) | exit_code=1
 ```
+
+## GitHub Action 接入指南
+
+`veriloop` 在独立虚拟环境（`update-environment: false` + `${RUNNER_TEMP}/veriloop-venv`）中运行，**绝不污染**调用方 job 的全局 `PATH`、Python 版本或已有依赖。
+
+### 最小零密钥接入（推荐起步）
+
+无需任何 API Key 或额外权限，每次 PR 自动执行 5 维确定性门禁：
+
+```yaml
+name: Veriloop Guardrails
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # 必须设为 0，确保 merge-base 精确比对与 SEC-1 读取基线策略
+
+      - uses: Run-0/veriloop@v0 # 或固定精确版本：Run-0/veriloop@v0.1.1
+        with:
+          mode: full
+```
+
+### 开启 SARIF Code Scanning 与可选异构 AI PR 评论
+
+按需补充 `security-events: write`（上传 SARIF）与 `pull-requests: write`（发布 PR 行内评论）：
+
+```yaml
+permissions:
+  contents: read
+  security-events: write # 仅在 upload-sarif: "true" 时需要
+  pull-requests: write   # 仅在 post-pr-comments: "true" 时需要
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - id: veriloop
+        uses: Run-0/veriloop@v0
+        with:
+          mode: full
+          test-cmd: "pytest -q"
+          sarif: ".veriloop/reports/guardrail.sarif"
+          upload-sarif: "true"
+          reviewer-cmd: "codex exec --sandbox read-only -"
+          spec: "docs/spec.md"
+          post-pr-comments: "true"
+          pr-comment-mode: "comment"
+          continue-on-guardrail-fail: "false"
+```
+
+### Action 输入参数（`inputs`）
+
+| 参数名 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `mode` | `"full"` | 检查模式：`'fast'`（增量快检）或 `'full'`（全仓扫描）。 |
+| `base` | `""` | 基线 Git ref（默认自动使用 `origin/<pr base_ref>` 或 `profile.yaml` 中的 `base_branch`）。 |
+| `test-cmd` | `""` | 可选测试套件命令，执行结果记入 `guardrail-latest.json`（默认超时 `600s`，可通过 `VERILOOP_TEST_TIMEOUT` 覆盖）。 |
+| `sarif` | `".veriloop/reports/guardrail.sarif"` | SARIF 2.1.0 输出路径（传 `""` 可关闭）。 |
+| `python-version` | `"3.12"` | `veriloop` 隔离虚拟环境使用的 Python 版本（`update-environment: false`，不改动调用方 Python）。 |
+| `reviewer-cmd` | `""` | 可选异构只读 CLI 评审命令（按需开启 AI 评审；留空则全程零密钥）。 |
+| `falsifier-cmd` | `""` | 可选独立反向证伪裁判 CLI 命令（默认复用 `reviewer-cmd`）。 |
+| `spec` | `""` | 可选需求规格文档路径，用于 `SPEC-3` 需求一致性审计。 |
+| `post-pr-comments` | `"false"` | 启用 `reviewer-cmd` 时是否幂等发布 PR 行内评论（`'true'` 或 `'false'`）。 |
+| `pr-comment-mode` | `"comment"` | GitHub Review 事件类型：`'comment'` 或 `'request-changes'`。 |
+| `github-token` | `${{ github.token }}` | `post-pr-comments: "true"` 时使用的 GitHub Token。 |
+| `upload-sarif` | `"false"` | 是否通过 `github/codeql-action/upload-sarif@v4` 上传 SARIF 至 Code Scanning（需 `security-events: write`）。 |
+| `continue-on-guardrail-fail` | `"false"` | 确定性门禁失败时是否继续执行可选 AI 评审（`'true'` 或 `'false'`）；默认失败即跳过以快速反馈并节省 Token。 |
+
+### Action 输出值（`outputs`）
+
+| 输出名 | 说明 |
+| :--- | :--- |
+| `exit-code` | `veriloop check` 退出码（通过为 `'0'`，失败为非零）。 |
+| `sarif-path` | 生成的 SARIF 2.1.0 文件路径（未生成或禁用时为空）。 |
+| `report-path` | 生成的门禁 JSON 报告路径（`.veriloop/reports/guardrail-latest.json`）。 |
+
+> **Fork PR 与企业版安全提示**：默认零密钥确定性模式（仅需 `contents: read`）可直接安全用于 `pull_request`（含外部 Fork PR）。启用 `reviewer-cmd`、`post-pr-comments: "true"` 或 `upload-sarif: "true"` 时，**切勿**在不可信 Fork PR 中通过 `pull_request_target` 暴露写权限或生产 LLM 密钥。GitHub Enterprise Server（GHES）通过环境变量 `GITHUB_SERVER_URL` 与 `GITHUB_API_URL` 自动兼容。
 
 ## 可选异构跨模型只读评审
 

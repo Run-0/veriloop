@@ -61,7 +61,7 @@ def run_git(
 ) -> subprocess.CompletedProcess[str]:
     """Execute a git command with UTF-8 decoding and cross-platform safety."""
     return subprocess.run(
-        ["git", *args],
+        ["git", "-c", "core.quotepath=false", *args],
         cwd=repo_root,
         capture_output=True,
         text=True,

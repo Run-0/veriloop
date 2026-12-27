@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -23,24 +25,108 @@ from veriloop.git_utils import (
 )
 
 
-def _run_test_command(repo_root: Path, command: str) -> dict[str, Any]:
+def _decode_stream_output(raw: str | bytes | None) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return raw
+
+
+def _resolve_test_timeout(explicit: int | None, policy_loop_cfg: dict[str, Any] | None) -> int:
+    if explicit is not None and explicit > 0:
+        return explicit
+    env_raw = os.environ.get("VERILOOP_TEST_TIMEOUT", "").strip()
+    if env_raw:
+        try:
+            env_val = int(env_raw)
+            if env_val > 0:
+                return env_val
+        except ValueError:
+            pass
+    try:
+        cfg_val = int((policy_loop_cfg or {}).get("test_cmd_timeout_sec", 600))
+        if cfg_val > 0:
+            return cfg_val
+    except (TypeError, ValueError):
+        pass
+    return 600
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _run_test_command(
+    repo_root: Path,
+    command: str,
+    *,
+    timeout_sec: int = 600,
+) -> dict[str, Any]:
     start = time.monotonic()
-    res = subprocess.run(
-        command,
-        cwd=repo_root,
-        shell=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    popen_kwargs: dict[str, Any] = {
+        "cwd": repo_root,
+        "shell": True,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(command, **popen_kwargs)
+    try:
+        stdout_raw, stderr_raw = proc.communicate(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        _terminate_process_tree(proc)
+        try:
+            stdout_raw, stderr_raw = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            stdout_raw, stderr_raw = "", ""
+        elapsed = round(time.monotonic() - start, 2)
+        stdout_lines = [ln for ln in _decode_stream_output(stdout_raw).splitlines() if ln.strip()]
+        stderr_lines = [ln for ln in _decode_stream_output(stderr_raw).splitlines() if ln.strip()]
+        return {
+            "command": command,
+            "exit_code": 124,
+            "passed": False,
+            "timed_out": True,
+            "timeout_sec": timeout_sec,
+            "duration_sec": elapsed,
+            "summary_line": f"Test command timed out after {timeout_sec}s.",
+            "stdout_tail": stdout_lines[-15:],
+            "stderr_tail": stderr_lines[-10:],
+        }
+
     elapsed = round(time.monotonic() - start, 2)
-    stdout_lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
-    stderr_lines = [ln for ln in res.stderr.splitlines() if ln.strip()]
+    stdout_lines = [ln for ln in _decode_stream_output(stdout_raw).splitlines() if ln.strip()]
+    stderr_lines = [ln for ln in _decode_stream_output(stderr_raw).splitlines() if ln.strip()]
     return {
         "command": command,
-        "exit_code": res.returncode,
-        "passed": res.returncode == 0,
+        "exit_code": proc.returncode,
+        "passed": proc.returncode == 0,
+        "timed_out": False,
+        "timeout_sec": timeout_sec,
         "duration_sec": elapsed,
         "summary_line": stdout_lines[-1] if stdout_lines else (stderr_lines[-1] if stderr_lines else ""),
         "stdout_tail": stdout_lines[-15:],
@@ -54,6 +140,7 @@ def run_check(
     mode: str = "fast",
     base: str | None = None,
     test_cmd: str | None = None,
+    test_timeout: int | None = None,
     sarif_path: Path | None = None,
     json_path: Path | None = None,
     write_default_report: bool = True,
@@ -77,7 +164,8 @@ def run_check(
     g4, contract_pairs = run_gate4(root, policy, changes, all_files=all_files)
     g5 = run_gate5(root, policy, changes, mode=mode)
 
-    test_summary = _run_test_command(root, test_cmd) if test_cmd else None
+    effective_timeout = _resolve_test_timeout(test_timeout, policy.profile.get("loop"))
+    test_summary = _run_test_command(root, test_cmd, timeout_sec=effective_timeout) if test_cmd else None
 
     report = CheckReport(
         tier=policy.tier,

@@ -42,7 +42,7 @@ veriloop init --tier standard --with-claude --with-hook
 | **Antigravity** | Root `plugin.json` + `hooks.json` (`veriloop hook`) + `rules/AGENTS.md` + `skills/` + `agents/` |
 | **Claude Code** | `.claude-plugin/plugin.json` + `CLAUDE.md` pointer (`veriloop init --with-claude`) reusing `skills/` & `agents/` |
 | **Codex CLI / Cursor / Windsurf / Copilot / Gemini CLI** | Standard `AGENTS.md` + open `SKILL.md` skills + standalone `veriloop` CLI |
-| **GitHub Actions (Zero Secrets)** | `uses: Run-0/veriloop@v0.1.1` (`action.yml`, deterministic check by default + opt-in AI review & SARIF upload) |
+| **GitHub Actions (Zero Secrets)** | `uses: Run-0/veriloop@v0` (or pinned `@v0.1.1`; isolated venv, deterministic check by default + opt-in SARIF upload & AI review) |
 
 ## Progressive 3-Tier Model
 
@@ -92,6 +92,97 @@ WARNING [SEC-1]: Policy file modified in current diff (.veriloop/dismissed.md); 
 ------------------------------------------------------------------------
 Result: 3 error(s), 2 warning(s) | exit_code=1
 ```
+
+## GitHub Action Usage
+
+`veriloop` runs inside an isolated virtual environment (`update-environment: false`, `${RUNNER_TEMP}/veriloop-venv`), so it never pollutes your job's `PATH`, Python version, or installed dependencies.
+
+### Minimal Zero-Secret Setup
+
+Runs deterministic guardrails (Gates 1-5) on every pull request with zero API keys or extra secrets:
+
+```yaml
+name: Veriloop Guardrails
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # required for accurate merge-base diff & SEC-1 base policy reading
+
+      - uses: Run-0/veriloop@v0 # or pin exact release: Run-0/veriloop@v0.1.1
+        with:
+          mode: full
+```
+
+### SARIF Code Scanning & Optional Cross-Model AI PR Review
+
+Enable GitHub Code Scanning uploads (`security-events: write`) and/or opt-in cross-model AI PR reviews (`pull-requests: write`):
+
+```yaml
+permissions:
+  contents: read
+  security-events: write # required only when upload-sarif: "true"
+  pull-requests: write   # required only when post-pr-comments: "true"
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - id: veriloop
+        uses: Run-0/veriloop@v0
+        with:
+          mode: full
+          test-cmd: "pytest -q"
+          sarif: ".veriloop/reports/guardrail.sarif"
+          upload-sarif: "true"
+          reviewer-cmd: "codex exec --sandbox read-only -"
+          spec: "docs/spec.md"
+          post-pr-comments: "true"
+          pr-comment-mode: "comment"
+          continue-on-guardrail-fail: "false"
+```
+
+### Action Inputs
+
+| Input | Default | Description |
+| :--- | :--- | :--- |
+| `mode` | `"full"` | Guardrail scan mode: `'fast'` (incremental) or `'full'` (full repo scan). |
+| `base` | `""` | Base Git ref (defaults to `origin/<pr base_ref>`, or `.veriloop/profile.yaml` `base_branch`). |
+| `test-cmd` | `""` | Optional test suite command executed and recorded in `guardrail-latest.json` (default timeout `600s`; override via `VERILOOP_TEST_TIMEOUT`). |
+| `sarif` | `".veriloop/reports/guardrail.sarif"` | Output path for the SARIF 2.1.0 report (set `""` to disable). |
+| `python-version` | `"3.12"` | Python version used inside veriloop's isolated virtual environment (`update-environment: false`). |
+| `reviewer-cmd` | `""` | Optional read-only cross-model CLI command (opt-in AI review; zero secrets needed when omitted). |
+| `falsifier-cmd` | `""` | Optional dedicated falsifier CLI command (defaults to `reviewer-cmd`). |
+| `spec` | `""` | Optional requirement specification file for `SPEC-3` compliance audit. |
+| `post-pr-comments` | `"false"` | Post idempotent PR inline comments when `reviewer-cmd` is enabled (`'true'` or `'false'`). |
+| `pr-comment-mode` | `"comment"` | GitHub Review event mode: `'comment'` or `'request-changes'`. |
+| `github-token` | `${{ github.token }}` | Token used when `post-pr-comments: "true"`. |
+| `upload-sarif` | `"false"` | Upload generated SARIF to GitHub Code Scanning via `github/codeql-action/upload-sarif@v4` (requires `security-events: write`). |
+| `continue-on-guardrail-fail` | `"false"` | Run optional AI review even when deterministic guardrails fail (`'true'` or `'false'`). By default, AI review is skipped on guardrail failure to fail fast and save tokens. |
+
+### Action Outputs
+
+| Output | Description |
+| :--- | :--- |
+| `exit-code` | Exit code returned by `veriloop check` (`'0'` on pass, non-zero on failure). |
+| `sarif-path` | Path to the generated SARIF 2.1.0 report (empty if disabled or not written). |
+| `report-path` | Path to the generated guardrail JSON report (`.veriloop/reports/guardrail-latest.json`). |
+
+> **Fork PR & Enterprise Security Notice**: The default zero-secret mode (`permissions: contents: read`) is safe to run on `pull_request` events, including untrusted forks. When opting into `reviewer-cmd`, `post-pr-comments: "true"`, or `upload-sarif: "true"`, **never** expose write tokens or LLM API keys to untrusted fork PRs via `pull_request_target`. GitHub Enterprise Server (GHES) is supported automatically via `GITHUB_SERVER_URL` and `GITHUB_API_URL`.
 
 ## Cross-Model Read-Only Review (Optional)
 

@@ -292,3 +292,75 @@ def test_bundler_reads_pitfalls_and_adrs_from_base_branch(tmp_path: Path) -> Non
     assert ".veriloop/adr/ADR-0001-layers.md" in adrs
     assert "ORIGINAL_BASE_ADR" in adrs[".veriloop/adr/ADR-0001-layers.md"]
     assert "TAMPERED_ADR" not in adrs[".veriloop/adr/ADR-0001-layers.md"]
+
+
+def test_synthesizer_blocks_path_traversal_and_formats_valid_file_uri(tmp_path: Path) -> None:
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("TOP_SECRET_LEAK_TOKEN\n", encoding="utf-8")
+
+    repo = init_git_repo(tmp_path / "trav-repo")
+    write_text(repo, ".veriloop/profile.yaml", "version: 1\ntier: standard\n")
+    write_text(repo, "src/app.py", "def ok():\n    return 1\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "chore: base")
+
+    cand_file = tmp_path / "malicious_cands.json"
+    cand_file.write_text(
+        json.dumps(
+            {
+                "subagent_id": "aicr-module-reviewer",
+                "suspicions": [
+                    {"file": "/etc/passwd", "start_line": 1, "end_line": 1, "title": "abs posix"},
+                    {"file": "../outside_secret.txt", "start_line": 1, "end_line": 1, "title": "rel parent"},
+                    {"file": "../../outside_secret.txt", "start_line": 1, "end_line": 1, "title": "deep parent"},
+                    {"file": str(outside.resolve()), "start_line": 1, "end_line": 1, "title": "abs outside"},
+                    {"file": "C:/Windows/win.ini", "start_line": 1, "end_line": 1, "title": "win drive"},
+                    {"file": "src/app.py", "start_line": 1, "end_line": 2, "title": "valid finding"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pre, _ = prefilter_candidates(repo, [cand_file], base="main")
+    assert pre["stats"]["invalid_location_count"] == 5
+    assert pre["stats"]["surviving_candidates"] == 1
+    assert pre["candidates"][0]["file"] == "src/app.py"
+    assert "TOP_SECRET_LEAK_TOKEN" not in json.dumps(pre)
+
+    judged_file = tmp_path / "judged.json"
+    judged_file.write_text(
+        json.dumps(
+            {
+                "subagent_id": "aicr-judge",
+                "findings": [
+                    {
+                        "file": "../outside_secret.txt",
+                        "start_line": 1,
+                        "end_line": 1,
+                        "status": "confirmed",
+                        "severity": "P0",
+                        "confidence": 99,
+                        "title": "Traversal bypass attempt",
+                    },
+                    {
+                        "file": "src/app.py",
+                        "start_line": 1,
+                        "end_line": 2,
+                        "status": "confirmed",
+                        "severity": "P1",
+                        "confidence": 92,
+                        "title": "Valid in-repo finding",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep = render_report(repo, [judged_file], base="main", update_state=False)
+    assert rep["coverage"]["invalid_location_count"] == 1
+    assert rep["coverage"]["inline_count"] == 1
+    assert "TOP_SECRET_LEAK_TOKEN" not in rep["markdown"]
+    expected_uri = f"{(repo / 'src/app.py').resolve().as_uri()}#L1-L2"
+    assert expected_uri in rep["markdown"]
+    assert "file:////" not in rep["markdown"]

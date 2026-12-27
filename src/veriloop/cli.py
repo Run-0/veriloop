@@ -51,6 +51,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         mode=mode,
         base=args.base,
         test_cmd=args.test_cmd,
+        test_timeout=args.test_timeout,
         sarif_path=Path(args.sarif) if args.sarif else None,
         json_path=Path(args.json) if args.json else None,
     )
@@ -208,6 +209,12 @@ def build_parser() -> argparse.ArgumentParser:
     mode_grp.add_argument("--full", action="store_true", help="Full repository scan mode.")
     p_check.add_argument("--base", default=None, help="Base Git ref (e.g. main, origin/main).")
     p_check.add_argument("--test-cmd", default=None, help="Optional test suite command to record.")
+    p_check.add_argument(
+        "--test-timeout",
+        type=int,
+        default=None,
+        help="Timeout in seconds for --test-cmd (defaults to VERILOOP_TEST_TIMEOUT or 600s).",
+    )
     p_check.add_argument("--sarif", default=None, help="Output SARIF 2.1.0 path.")
     p_check.add_argument("--json", default=None, help="Additional JSON report path.")
     p_check.add_argument("--path", default=None, help="Repository path (defaults to cwd).")
@@ -272,6 +279,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     # Fast-path bypass before constructing full parser for ultra-fast hook execution (<100ms)
     raw_args = list(sys.argv[1:] if argv is None else argv)
@@ -280,6 +297,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return run_hook(raw_args[1])
 
+    _ensure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(raw_args)
     if hasattr(args, "func"):

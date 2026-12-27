@@ -88,6 +88,7 @@ DEFAULT_PROFILE: dict[str, Any] = {
     },
     "loop": {
         "max_auto_fix_retries": 3,
+        "test_cmd_timeout_sec": 600,
     },
     "team": {
         "codeowners_path": ".github/CODEOWNERS",

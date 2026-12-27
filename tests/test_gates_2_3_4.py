@@ -9,8 +9,15 @@ from pathlib import Path
 import pytest
 
 from veriloop.cli import main as cli_main
+from veriloop.gates.base import CheckReport, Finding, GateResult
 from veriloop.gates.runner import run_check
-from veriloop.git_utils import BaseRefNotFoundError, get_ref_sha
+from veriloop.git_utils import (
+    BaseRefNotFoundError,
+    collect_changes,
+    get_dirty_paths,
+    get_ref_sha,
+    list_tracked_and_untracked_files,
+)
 from tests.conftest import git, init_git_repo, write_text
 
 
@@ -271,3 +278,100 @@ def test_explicit_missing_base_fails_fast_and_merge_base_ignores_teammate_main_c
     assert rep.base_sha == latest_main_sha
     assert rep.error_count == 0
     assert rep.exit_code == 0
+
+
+def test_sarif_replaces_dot_uri_for_repo_level_gate3_findings(tmp_path: Path) -> None:
+    repo = _make_base_repo(tmp_path, "sarif-dot")
+    git(repo, "checkout", "-b", "feat/wide-spread")
+    for idx in range(4):
+        write_text(repo, f"area{idx}/mod.py", f"V = {idx}\n")
+
+    sarif_file = repo / ".veriloop/reports/guardrail.sarif"
+    rep = run_check(repo, mode="fast", base="main", sarif_path=sarif_file, write_default_report=False)
+    g3 = next(g for g in rep.gates if g.gate == "gate-3-scope")
+    assert any(f.rule_id == "scope:cross-module-spread" for f in g3.findings)
+
+    sarif = json.loads(sarif_file.read_text(encoding="utf-8"))
+    results = sarif["runs"][0]["results"]
+    spread_results = [r for r in results if r["ruleId"] == "scope:cross-module-spread"]
+    assert len(spread_results) == 1
+    uri = spread_results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+    assert uri != "."
+    assert uri in rep.changed_files
+
+    # Also verify empty changed_files falls back to .veriloop/profile.yaml (never ".")
+    empty_rep = CheckReport(
+        tier="lite",
+        mode="fast",
+        base_ref="main",
+        base_sha="abc",
+        policy_source="base:main",
+        policy_modified_in_diff=[],
+        changed_files=[],
+        gates=[
+            GateResult(
+                gate="gate-3-scope",
+                status="warn",
+                findings=[
+                    Finding(
+                        gate="gate-3-scope",
+                        rule_id="scope:blast-radius-files",
+                        level="WARNING",
+                        file=".",
+                        line=1,
+                        message="Too many files",
+                        remediation_hint="Split PR",
+                    )
+                ],
+            )
+        ],
+    )
+    fallback_uri = empty_rep.to_sarif()["runs"][0]["results"][0]["locations"][0]["physicalLocation"][
+        "artifactLocation"
+    ]["uri"]
+    assert fallback_uri == ".veriloop/profile.yaml"
+
+
+def test_check_test_cmd_timeout_returns_124_without_hanging(tmp_path: Path) -> None:
+    repo = _make_base_repo(tmp_path, "timeout")
+    write_text(repo, "src/ok.py", "X = 1\n")
+    slow_cmd = f'"{sys.executable}" -c "import time; time.sleep(10)"'
+    rep = run_check(
+        repo,
+        mode="fast",
+        base="main",
+        test_cmd=slow_cmd,
+        test_timeout=1,
+        write_default_report=False,
+    )
+    assert rep.test_run_summary is not None
+    assert rep.test_run_summary["exit_code"] == 124
+    assert rep.test_run_summary["passed"] is False
+    assert rep.test_run_summary["timed_out"] is True
+    assert "timed out" in rep.test_run_summary["summary_line"].lower()
+    assert rep.exit_code == 1
+
+
+def test_git_utils_handles_non_ascii_chinese_filenames(tmp_path: Path) -> None:
+    repo = init_git_repo(tmp_path / "cn-paths")
+    write_text(repo, ".veriloop/profile.yaml", "version: 1\ntier: lite\n")
+    write_text(repo, "src/模块.py", "值 = 1\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "chore: base with chinese filename")
+
+    git(repo, "checkout", "-b", "feat/cn")
+    write_text(repo, "src/模块.py", "值 = 2\n")
+    write_text(repo, "src/新文件.py", "def 问候():\n    return '你好'\n")
+
+    changes = collect_changes(repo, "main")
+    changed_paths = {c.path for c in changes}
+    assert "src/模块.py" in changed_paths
+    assert "src/新文件.py" in changed_paths
+
+    dirty = get_dirty_paths(repo)
+    assert "src/模块.py" in dirty
+    assert "src/新文件.py" in dirty
+
+    all_files = set(list_tracked_and_untracked_files(repo))
+    assert "src/模块.py" in all_files
+    assert "src/新文件.py" in all_files

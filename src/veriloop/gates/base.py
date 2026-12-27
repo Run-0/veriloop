@@ -136,7 +136,10 @@ class CheckReport:
                     "help": {"text": finding.remediation_hint},
                 }
             sarif_level = "error" if finding.level == "ERROR" else ("warning" if finding.level == "WARNING" else "note")
-            loc_file = finding.file or "."
+            loc_file = (finding.file or "").strip()
+            if not loc_file or loc_file == ".":
+                fallback_changed = next((p for p in self.changed_files if p and p != "."), None)
+                loc_file = fallback_changed or ".veriloop/profile.yaml"
             line_num = max(1, int(finding.line or 1))
             results.append(
                 {

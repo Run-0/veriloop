@@ -27,6 +27,7 @@ from veriloop.review.pr_commenter import (
     REVIEW_MARKER,
     _publish_via_gh_cli,
     build_pr_review_payload,
+    publish_pr_review,
 )
 from veriloop.review.synthesizer import render_report
 from tests.conftest import git, init_git_repo, write_text
@@ -539,3 +540,89 @@ def test_js_ts_adapter_ignores_untrusted_repo_node_modules_depcruise(
     assert not sentinel.exists()
     assert len(res.edges) == 1
     assert res.edges[0].target_file == "src/b.ts"
+
+
+def test_pr_commenter_supports_ghes_server_and_api_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = init_git_repo(tmp_path / "ghes")
+    write_text(repo, ".veriloop/profile.yaml", "version: 1\ntier: lite\n")
+    write_text(repo, "src/a.py", "def a():\n    return 1\n")
+    write_text(repo, "src/peer.py", "def peer():\n    return 2\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "base")
+
+    git(repo, "checkout", "-b", "feat/ghes")
+    write_text(repo, "src/a.py", "def a():\n    return 3\n")
+    git(repo, "add", "src/a.py")
+    git(repo, "commit", "-m", "feat: touch a")
+
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://git.corp.example.com/")
+    monkeypatch.setenv("GITHUB_API_URL", "https://git.corp.example.com/api/v3/")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_test_token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "acme/demo")
+
+    report = {
+        "head_sha": "deadbeef",
+        "risk_level": "HIGH",
+        "coverage": {"policy_source": "base:main", "collapsible_count": 0},
+        "inline_comments": [
+            {
+                "file": "src/peer.py",
+                "start_line": 1,
+                "end_line": 1,
+                "severity": "P1",
+                "confidence": 90,
+                "title": "Out-of-diff peer finding",
+            }
+        ],
+    }
+    payload = build_pr_review_payload(repo, report, base_ref="main", repo_slug="acme/demo")
+    assert "https://git.corp.example.com/acme/demo/blob/deadbeef/src/peer.py#L1" in payload["body"]
+    assert "https://github.com/" not in payload["body"]
+
+    report_path = repo / ".veriloop/reports/aicr-latest.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    called_urls: list[tuple[str, str]] = []
+
+    def fake_api_req(method: str, url: str, token: str, body=None):
+        called_urls.append((method, url))
+        return [] if method == "GET" else {"id": 99}
+
+    monkeypatch.setattr("veriloop.review.pr_commenter._github_api_request", fake_api_req)
+    out = publish_pr_review(repo, 42, report_path, base="main")
+    assert out["id"] == 99
+    assert any(
+        m == "POST" and u == "https://git.corp.example.com/api/v3/repos/acme/demo/pulls/42/reviews"
+        for m, u in called_urls
+    )
+    assert all("api.github.com" not in u for _, u in called_urls)
+
+
+def test_marketplace_action_ci_and_template_contracts() -> None:
+    action_text = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+    ci_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    tpl_text = (REPO_ROOT / "src/veriloop/templates/github-workflow.yml.tpl").read_text(encoding="utf-8")
+
+    for name, content in (("action.yml", action_text), ("ci.yml", ci_text), ("template", tpl_text)):
+        assert "actions/checkout@v4" not in content, f"Deprecated checkout@v4 in {name}"
+        assert "actions/setup-python@v5" not in content, f"Deprecated setup-python@v5 in {name}"
+        assert "upload-sarif@v3" not in content, f"Deprecated upload-sarif@v3 in {name}"
+
+    action_yaml = yaml.safe_load(action_text)
+    assert action_yaml["branding"]["icon"] == "shield"
+    assert set(action_yaml["outputs"].keys()) >= {"exit-code", "sarif-path", "report-path"}
+    assert "continue-on-guardrail-fail" in action_yaml["inputs"]
+    assert "actions/setup-python@v6" in action_text
+    assert "update-environment: false" in action_text
+    assert "github/codeql-action/upload-sarif@v4" in action_text
+    assert "PYTHONUTF8" in action_text
+
+    ci_yaml = yaml.safe_load(ci_text)
+    assert "action-smoke" in ci_yaml["jobs"]
+    assert set(ci_yaml["jobs"]["action-smoke"]["strategy"]["matrix"]["os"]) == {
+        "ubuntu-latest",
+        "windows-latest",
+    }

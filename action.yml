@@ -24,7 +24,7 @@ inputs:
     required: false
     default: ".veriloop/reports/guardrail.sarif"
   python-version:
-    description: "Python version to install veriloop with"
+    description: "Python version used inside veriloop's isolated virtual environment"
     required: false
     default: "3.12"
   reviewer-cmd:
@@ -55,23 +55,59 @@ inputs:
     description: "Upload generated SARIF report to GitHub Code Scanning ('true' or 'false'; requires security-events: write)"
     required: false
     default: "false"
+  continue-on-guardrail-fail:
+    description: "Run optional AI review even when deterministic guardrails fail ('true' or 'false'; fail-fast by default)"
+    required: false
+    default: "false"
+
+outputs:
+  exit-code:
+    description: "Exit code returned by 'veriloop check' ('0' on pass, non-zero on failure)"
+    value: ${{ steps.guardrails.outputs.exit-code }}
+  sarif-path:
+    description: "Path to the generated SARIF 2.1.0 report (empty if disabled or not written)"
+    value: ${{ steps.guardrails.outputs.sarif-path }}
+  report-path:
+    description: "Path to the generated guardrail JSON report (.veriloop/reports/guardrail-latest.json)"
+    value: ${{ steps.guardrails.outputs.report-path }}
 
 runs:
   using: "composite"
   steps:
-    - name: Set up Python
-      uses: actions/setup-python@v5
+    - name: Set up isolated Python
+      id: setup-python
+      uses: actions/setup-python@v6
       with:
         python-version: ${{ inputs.python-version }}
+        update-environment: false
 
-    - name: Install veriloop
+    - name: Install veriloop in isolated venv
+      id: install
       shell: bash
-      run: python -m pip install --no-cache-dir "${{ github.action_path }}"
+      env:
+        VL_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        VL_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        VENV_DIR="${RUNNER_TEMP:-/tmp}/veriloop-venv"
+        rm -rf "$VENV_DIR"
+        "$VL_PYTHON" -m venv "$VENV_DIR"
+        if [ -x "$VENV_DIR/Scripts/python.exe" ]; then
+          VENV_PY="$VENV_DIR/Scripts/python.exe"
+          VERILOOP_BIN="$VENV_DIR/Scripts/veriloop.exe"
+        else
+          VENV_PY="$VENV_DIR/bin/python"
+          VERILOOP_BIN="$VENV_DIR/bin/veriloop"
+        fi
+        "$VENV_PY" -m pip install --no-cache-dir --quiet "$VL_ACTION_PATH"
+        echo "veriloop_bin=$VERILOOP_BIN" >> "$GITHUB_OUTPUT"
 
     - name: Run deterministic guardrails
       id: guardrails
       shell: bash
       env:
+        VERILOOP_BIN: ${{ steps.install.outputs.veriloop_bin }}
+        PYTHONUTF8: "1"
         VL_MODE: ${{ inputs.mode }}
         VL_BASE: ${{ inputs.base }}
         VL_TEST_CMD: ${{ inputs.test-cmd }}
@@ -109,11 +145,23 @@ runs:
         fi
         LOG_FILE="${RUNNER_TEMP:-/tmp}/veriloop-check.log"
         set +e
-        veriloop "${ARGS[@]}" | tee "$LOG_FILE"
+        "$VERILOOP_BIN" "${ARGS[@]}" | tee "$LOG_FILE"
         RC=${PIPESTATUS[0]}
         set -e
-        if [ -n "$VL_SARIF" ] && [ -f "$VL_SARIF" ] && [ -n "${GITHUB_OUTPUT:-}" ]; then
-          echo "sarif_exists=true" >> "$GITHUB_OUTPUT"
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          echo "exit-code=$RC" >> "$GITHUB_OUTPUT"
+          if [ -f ".veriloop/reports/guardrail-latest.json" ]; then
+            echo "report-path=.veriloop/reports/guardrail-latest.json" >> "$GITHUB_OUTPUT"
+          else
+            echo "report-path=" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$VL_SARIF" ] && [ -f "$VL_SARIF" ]; then
+            echo "sarif_exists=true" >> "$GITHUB_OUTPUT"
+            echo "sarif-path=$VL_SARIF" >> "$GITHUB_OUTPUT"
+          else
+            echo "sarif_exists=false" >> "$GITHUB_OUTPUT"
+            echo "sarif-path=" >> "$GITHUB_OUTPUT"
+          fi
         fi
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
           {
@@ -126,15 +174,17 @@ runs:
         exit "$RC"
 
     - name: Upload SARIF to GitHub Code Scanning
-      if: always() && inputs.upload-sarif == 'true' && steps.guardrails.outputs.sarif_exists == 'true'
-      uses: github/codeql-action/upload-sarif@v3
+      if: ${{ !cancelled() && inputs.upload-sarif == 'true' && steps.guardrails.outputs.sarif_exists == 'true' }}
+      uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: ${{ inputs.sarif }}
 
     - name: Optional cross-model AI review
-      if: inputs.reviewer-cmd != ''
+      if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.reviewer-cmd != '' && (steps.guardrails.outcome == 'success' || inputs.continue-on-guardrail-fail == 'true') }}
       shell: bash
       env:
+        VERILOOP_BIN: ${{ steps.install.outputs.veriloop_bin }}
+        PYTHONUTF8: "1"
         VL_BASE: ${{ inputs.base }}
         VL_SPEC: ${{ inputs.spec }}
         VL_REVIEWER_CMD: ${{ inputs.reviewer-cmd }}
@@ -153,15 +203,15 @@ runs:
         BUNDLE_ARGS=("bundle" "--out" ".veriloop/reports/review-bundle.json")
         [ -n "$EFFECTIVE_BASE" ] && BUNDLE_ARGS+=("--base" "$EFFECTIVE_BASE")
         [ -n "$VL_SPEC" ] && BUNDLE_ARGS+=("--spec" "$VL_SPEC")
-        veriloop "${BUNDLE_ARGS[@]}"
+        "$VERILOOP_BIN" "${BUNDLE_ARGS[@]}"
 
         REV_ARGS=("review" "--bundle" ".veriloop/reports/review-bundle.json" "--reviewer-cmd" "$VL_REVIEWER_CMD" "--md" ".veriloop/reports/aicr-latest.md" "--out" ".veriloop/reports/aicr-latest.json")
         [ -n "$VL_FALSIFIER_CMD" ] && REV_ARGS+=("--falsifier-cmd" "$VL_FALSIFIER_CMD")
         [ -n "$EFFECTIVE_BASE" ] && REV_ARGS+=("--base" "$EFFECTIVE_BASE")
-        veriloop "${REV_ARGS[@]}"
+        "$VERILOOP_BIN" "${REV_ARGS[@]}"
 
         if [ "$VL_POST_PR" = "true" ] && [ -n "$PR_NUM" ]; then
           PR_ARGS=("pr-comment" "--pr" "$PR_NUM" "--report" ".veriloop/reports/aicr-latest.json" "--mode" "$VL_PR_MODE")
           [ -n "$EFFECTIVE_BASE" ] && PR_ARGS+=("--base" "$EFFECTIVE_BASE")
-          veriloop "${PR_ARGS[@]}"
+          "$VERILOOP_BIN" "${PR_ARGS[@]}"
         fi

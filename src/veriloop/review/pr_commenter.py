@@ -111,11 +111,12 @@ def build_pr_review_payload(
             "contracts or callers) and are promoted here to avoid GitHub API 422 errors._"
         )
         body_lines.append("")
+        server_url = (os.environ.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
         for item in out_of_diff_findings:
             rel = item["file"]
             ln = item["start_line"]
             loc_link = (
-                f"[`{rel}:{ln}`](https://github.com/{repo_slug}/blob/{head_sha}/{rel}#L{ln})"
+                f"[`{rel}:{ln}`]({server_url}/{repo_slug}/blob/{head_sha}/{rel}#L{ln})"
                 if repo_slug
                 else f"`{rel}:{ln}`"
             )
@@ -307,7 +308,8 @@ def publish_pr_review(
 
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     if token and repo_slug:
-        api_base = f"https://api.github.com/repos/{repo_slug}/pulls/{pr_number}/reviews"
+        api_url = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+        api_base = f"{api_url}/repos/{repo_slug}/pulls/{pr_number}/reviews"
         # Annotate previous veriloop reviews as superseded on incremental re-runs
         try:
             existing = _github_api_request("GET", f"{api_base}?per_page=100", token)

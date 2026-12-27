@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from veriloop import __version__
@@ -64,8 +64,22 @@ def _load_all_inputs(input_paths: list[Path]) -> list[dict[str, Any]]:
 
 
 def _read_file_lines_safe(repo_root: Path, rel_path: str) -> list[str] | None:
-    full = repo_root / to_posix(rel_path)
-    if not full.is_file():
+    raw = str(rel_path or "").strip()
+    posix = to_posix(raw)
+    if (
+        not posix
+        or posix.startswith("/")
+        or Path(posix).is_absolute()
+        or PureWindowsPath(raw).is_absolute()
+        or bool(re.match(r"^[A-Za-z]:", posix))
+    ):
+        return None
+    root_resolved = repo_root.resolve()
+    try:
+        full = (root_resolved / posix).resolve()
+    except OSError:
+        return None
+    if not full.is_relative_to(root_resolved) or not full.is_file():
         return None
     try:
         return full.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -240,6 +254,8 @@ def _build_review_sarif(findings: list[dict[str, Any]]) -> dict[str, Any]:
             rules[rule_id] = {"id": rule_id, "shortDescription": {"text": rule_id}}
         sev = _normalize_severity(item.get("severity"))
         level = "error" if sev in ("P0", "P1") else "warning"
+        raw_uri = to_posix(str(item.get("file", "")))
+        artifact_uri = raw_uri if raw_uri and raw_uri != "." else ".veriloop/profile.yaml"
         results.append(
             {
                 "ruleId": rule_id,
@@ -254,7 +270,7 @@ def _build_review_sarif(findings: list[dict[str, Any]]) -> dict[str, Any]:
                 "locations": [
                     {
                         "physicalLocation": {
-                            "artifactLocation": {"uri": to_posix(str(item.get("file", ".")))},
+                            "artifactLocation": {"uri": artifact_uri},
                             "region": {
                                 "startLine": max(1, int(item.get("start_line", 1))),
                                 "endLine": max(1, int(item.get("end_line", item.get("start_line", 1)))),
@@ -319,11 +335,11 @@ def _render_markdown(report: dict[str, Any], repo_root: Path) -> str:
     else:
         for item in inline_items:
             file_rel = item["file"]
-            abs_uri = (repo_root / file_rel).resolve().as_posix()
+            file_uri = (repo_root / file_rel).resolve().as_uri()
             s_ln = item["start_line"]
             e_ln = item["end_line"]
             lines.append(f"### [{item['severity']} | {item['confidence']}%] {item['title']}")
-            lines.append(f"- **Location**: [{file_rel}:{s_ln}-{e_ln}](file:///{abs_uri}#L{s_ln}-L{e_ln})")
+            lines.append(f"- **Location**: [{file_rel}:{s_ln}-{e_ln}]({file_uri}#L{s_ln}-L{e_ln})")
             lines.append(f"- **Category**: `{item.get('category', 'general')}`")
             if item.get("corroborated_by"):
                 lines.append(f"- **Perspectives**: {', '.join(item['corroborated_by'])}")

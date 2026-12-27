@@ -15,11 +15,11 @@ jobs:
         python-version: ["3.10", "3.12"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -87,3 +87,55 @@ jobs:
               )
               assert prompt_check.returncode == 0
               print("Wheel isolated install smoke test passed.")
+
+  action-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Run composite action end-to-end
+        id: veriloop
+        uses: ./
+        with:
+          mode: full
+          base: HEAD
+          sarif: .veriloop/reports/guardrail.sarif
+          upload-sarif: "false"
+
+      - name: Verify action outputs, SARIF validity, and PATH isolation
+        shell: bash
+        env:
+          VL_EXIT_CODE: ${{ steps.veriloop.outputs.exit-code }}
+          VL_SARIF_PATH: ${{ steps.veriloop.outputs.sarif-path }}
+          VL_REPORT_PATH: ${{ steps.veriloop.outputs.report-path }}
+        run: |
+          set -euo pipefail
+          test "$VL_EXIT_CODE" = "0"
+          test -f "$VL_SARIF_PATH"
+          test -f "$VL_REPORT_PATH"
+          if command -v veriloop >/dev/null 2>&1; then
+            echo "ERROR: veriloop leaked onto caller PATH: $(command -v veriloop)" >&2
+            exit 1
+          fi
+          if command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
+            PY_CMD="python"
+          else
+            PY_CMD="python3"
+          fi
+          "$PY_CMD" -c '
+          import json, os
+          data = json.load(open(os.environ["VL_SARIF_PATH"], encoding="utf-8"))
+          assert data.get("version") == "2.1.0", data.get("version")
+          for run in data.get("runs", []):
+              for res in run.get("results", []):
+                  for loc in res.get("locations", []):
+                      uri = loc.get("physicalLocation", {}).get("artifactLocation", {}).get("uri", "")
+                      assert uri and uri != ".", f"Invalid SARIF artifactLocation.uri: {uri!r}"
+          print("action-smoke verified:", os.environ["VL_SARIF_PATH"])
+          '
