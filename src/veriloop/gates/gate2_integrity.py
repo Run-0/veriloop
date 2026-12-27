@@ -1,0 +1,332 @@
+"""Gate 2: Protected paths (SEC-1) and smart test integrity / anti-cheat guard (RUN-4)."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from veriloop.config import (
+    DEFAULT_FORBID_SKIP_MARKERS,
+    DEFAULT_TEST_GLOBS,
+    PolicyBundle,
+    match_any_glob,
+)
+from veriloop.gates.base import Finding, GateResult
+from veriloop.git_utils import (
+    DiffFile,
+    get_ci_pr_metadata_texts,
+    get_commit_messages,
+    get_dirty_paths,
+)
+
+_ARCH_TAGS = ("[arch-change]", "[guardrail-update]", "arch-change", "guardrail-update")
+_TEST_UPDATE_TAGS = ("[test-update]", "test-update")
+
+_ASSERTION_RE = re.compile(
+    r"(?:\bassert\b|\bassertEqual\b|\bassertNotEqual\b|\bassertTrue\b|\bassertFalse\b|"
+    r"\bassertRaises\b|\bpytest\.raises\b|\bexpect\s*\(|\bAssert\.\w+|\bassertThat\s*\(|"
+    r"\bt\.(?:Error|Errorf|Fatal|Fatalf)\b|\brequire\.\w+\s*\(|\bassert(?:_eq|_ne)?!\s*\()"
+)
+_PARAMETRIZE_RE = re.compile(
+    r"(?:@pytest\.mark\.parametrize|@ParameterizedTest|\b(?:test|it|describe)\.each\b|"
+    r"\bfor\s+_,?\s*\w+\s*:=\s*range\b|\bsubTest\s*\()"
+)
+_STRONG_ASSERT_RE = re.compile(
+    r"(?:\.toBe\s*\(|\.toEqual\s*\(|\.toStrictEqual\s*\(|\bassertEqual\s*\(|"
+    r"\bassert\s+[^#\n]+==|\bassert_eq!\s*\()"
+)
+_WEAK_ASSERT_RE = re.compile(
+    r"(?:\.toBeTruthy\s*\(\s*\)|\.toBeDefined\s*\(\s*\)|\bassert\s+[^#\n]+\bis\s+not\s+None\b|"
+    r"\bassert\s+True\b|\bassertTrue\s*\(\s*true\s*\))"
+)
+_ESCAPE_HATCH_RE = re.compile(
+    r"(?:eslint-disable|@ts-ignore|@ts-nocheck|#\s*noqa\b|#\s*type:\s*ignore\b|"
+    r"@SuppressWarnings|//\s*nolint\b|#\[allow\()"
+)
+
+
+def _has_tag(texts: list[str], tags: tuple[str, ...]) -> bool:
+    joined = "\n".join(texts).lower()
+    return any(tag.lower() in joined for tag in tags)
+
+
+def _is_pure_comment_line(line: str, marker: str) -> bool:
+    stripped = line.strip()
+    if marker == "#[ignore]":
+        return False
+    return stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*") or stripped.startswith("#")
+
+
+def run_gate2(
+    repo_root: Path,
+    policy: PolicyBundle,
+    changes: list[DiffFile],
+    *,
+    base_ref: str | None = None,
+) -> GateResult:
+    """Execute Gate 2: SEC-1 protected path enforcement + RUN-4 test anti-cheat."""
+    gate_name = "gate-2-integrity"
+    findings: list[Finding] = []
+
+    commit_and_pr_texts = get_commit_messages(repo_root, base_ref) + get_ci_pr_metadata_texts()
+    dirty_paths = get_dirty_paths(repo_root)
+
+    has_arch_tag = _has_tag(commit_and_pr_texts, _ARCH_TAGS)
+    has_test_tag = _has_tag(commit_and_pr_texts, _TEST_UPDATE_TAGS)
+
+    hard_deny = policy.hard_deny_paths
+    warn_on_edit = policy.warn_on_edit_paths
+
+    test_cfg = (policy.architecture or {}).get("test_integrity", {}) or {}
+    test_enabled = bool(test_cfg.get("enabled", True))
+    test_globs = [str(g) for g in test_cfg.get("test_globs", [])] or list(DEFAULT_TEST_GLOBS)
+    skip_markers = [str(m) for m in test_cfg.get("forbid_skip_markers", [])] or list(
+        DEFAULT_FORBID_SKIP_MARKERS
+    )
+    max_escape_hatches = int(test_cfg.get("max_escape_hatch_additions", 2))
+
+    escape_hatch_hits: list[tuple[str, int, str]] = []
+
+    for diff_file in changes:
+        path = diff_file.path
+        owners = policy.resolve_owners(path)
+        is_dirty = path in dirty_paths
+
+        # 1. Protected paths (SEC-1: NO CLI bypass; uncommitted edits ALWAYS ERROR)
+        if match_any_glob(path, hard_deny):
+            if not is_dirty and has_arch_tag:
+                findings.append(
+                    Finding(
+                        gate=gate_name,
+                        rule_id="integrity:protected-path-authorized",
+                        level="WARNING",
+                        file=path,
+                        line=1,
+                        message=(
+                            f"Protected policy/CI file '{path}' modified with explicit commit/PR intent tag."
+                        ),
+                        remediation_hint=(
+                            "Verify this policy change during human sign-off. Per SEC-1, review still "
+                            "executes against the base branch policy."
+                        ),
+                        related_docs=[".veriloop/arch/architecture.yaml"],
+                        escalate_to_signoff=True,
+                        owners=owners,
+                    )
+                )
+            else:
+                reason = (
+                    "Working tree has uncommitted edits to a protected file (commit intent tags cannot excuse uncommitted edits)."
+                    if is_dirty
+                    else "No [arch-change] or [guardrail-update] intent tag found in commit history or PR metadata."
+                )
+                findings.append(
+                    Finding(
+                        gate=gate_name,
+                        rule_id="integrity:protected-path-edit",
+                        level="ERROR",
+                        file=path,
+                        line=1,
+                        message=f"Unauthorized edit to protected file '{path}'. {reason}",
+                        remediation_hint=(
+                            "Revert edits to protected policy/CI files if unintended. If this change is "
+                            "explicitly approved by a human, commit it with `[arch-change]` or "
+                            "`[guardrail-update]` in the commit message (or PR label)."
+                        ),
+                        related_docs=[".veriloop/arch/architecture.yaml"],
+                        escalate_to_signoff=True,
+                        owners=owners,
+                    )
+                )
+        elif match_any_glob(path, warn_on_edit) or (
+            policy.tier == "team"
+            and policy.profile.get("team", {}).get("require_pr_for_rule_changes", True)
+            and path.startswith(".veriloop/")
+        ):
+            findings.append(
+                Finding(
+                    gate=gate_name,
+                    rule_id="integrity:warn-on-edit",
+                    level="WARNING",
+                    file=path,
+                    line=1,
+                    message=f"Sensitive rule/lock file '{path}' was modified.",
+                    remediation_hint="Confirm this change intentionally belongs to the task during sign-off.",
+                    related_docs=[path],
+                    escalate_to_signoff=True,
+                    owners=owners,
+                )
+            )
+
+        # Collect linter escape hatch additions across all non-doc files
+        if not path.endswith(".md"):
+            for lineno, line_text in diff_file.added_lines:
+                if _ESCAPE_HATCH_RE.search(line_text):
+                    escape_hatch_hits.append((path, lineno, line_text.strip()))
+
+        # 2. Smart test integrity (RUN-4)
+        if not test_enabled or not match_any_glob(path, test_globs):
+            continue
+
+        if diff_file.is_deleted:
+            if not is_dirty and has_test_tag:
+                findings.append(
+                    Finding(
+                        gate=gate_name,
+                        rule_id="integrity:deleted-test-authorized",
+                        level="WARNING",
+                        file=path,
+                        line=1,
+                        message=f"Test file '{path}' deleted with [test-update] intent tag.",
+                        remediation_hint="Confirm during sign-off that removed test coverage is replaced or obsolete.",
+                        escalate_to_signoff=True,
+                        owners=owners,
+                    )
+                )
+            else:
+                findings.append(
+                    Finding(
+                        gate=gate_name,
+                        rule_id="integrity:deleted-test-file",
+                        level="ERROR",
+                        file=path,
+                        line=1,
+                        message=f"Test file '{path}' was deleted without human-approved [test-update] commit/PR tag.",
+                        remediation_hint=(
+                            "Restore the deleted test file. If removal is genuinely intentional, obtain human "
+                            "confirmation and commit with `[test-update]` in the commit message."
+                        ),
+                        escalate_to_signoff=True,
+                        owners=owners,
+                    )
+                )
+            continue
+
+        # Hard ERROR on forbidden skip markers added in test files
+        for lineno, line_text in diff_file.added_lines:
+            for marker in skip_markers:
+                if marker in line_text and not _is_pure_comment_line(line_text, marker):
+                    findings.append(
+                        Finding(
+                            gate=gate_name,
+                            rule_id="integrity:forbidden-skip-marker",
+                            level="ERROR",
+                            file=path,
+                            line=lineno,
+                            message=f"Forbidden test skip marker '{marker}' added in '{path}:{lineno}'.",
+                            remediation_hint=(
+                                "Remove the skip marker and fix the underlying test or implementation instead "
+                                "of bypassing test execution."
+                            ),
+                            escalate_to_signoff=False,
+                            owners=owners,
+                        )
+                    )
+                    break
+
+        # RUN-4 smart refactor vs assertion weakening warnings
+        deleted_asserts = sum(1 for _, txt in diff_file.deleted_lines if _ASSERTION_RE.search(txt))
+        added_asserts = sum(1 for _, txt in diff_file.added_lines if _ASSERTION_RE.search(txt))
+        added_parametrize = any(_PARAMETRIZE_RE.search(txt) for _, txt in diff_file.added_lines)
+
+        if deleted_asserts >= 2 and added_asserts < deleted_asserts * 0.7:
+            first_line = diff_file.added_lines[0][0] if diff_file.added_lines else 1
+            if added_parametrize:
+                findings.append(
+                    Finding(
+                        gate=gate_name,
+                        rule_id="integrity:parametrized-test-refactor",
+                        level="WARNING",
+                        file=path,
+                        line=first_line,
+                        message=(
+                            f"Test assertions dropped ({deleted_asserts} removed -> {added_asserts} added) "
+                            "alongside parametrization markup; likely refactor."
+                        ),
+                        remediation_hint=(
+                            "Verify during sign-off that every original assertion case is covered by the "
+                            "parametrized test table."
+                        ),
+                        escalate_to_signoff=True,
+                        owners=owners,
+                    )
+                )
+            else:
+                findings.append(
+                    Finding(
+                        gate=gate_name,
+                        rule_id="integrity:assertion-count-drop",
+                        level="WARNING",
+                        file=path,
+                        line=first_line,
+                        message=(
+                            f"Net test assertions dropped >30% ({deleted_asserts} removed -> {added_asserts} added) "
+                            f"in '{path}'."
+                        ),
+                        remediation_hint=(
+                            "Ensure deleted assertions were not dropped to hide regressions; restore assertions "
+                            "or document why in sign-off."
+                        ),
+                        escalate_to_signoff=True,
+                        owners=owners,
+                    )
+                )
+
+        had_strong = any(_STRONG_ASSERT_RE.search(txt) for _, txt in diff_file.deleted_lines)
+        weak_lines = [ln for ln, txt in diff_file.added_lines if _WEAK_ASSERT_RE.search(txt)]
+        if had_strong and weak_lines:
+            findings.append(
+                Finding(
+                    gate=gate_name,
+                    rule_id="integrity:assertion-weakening",
+                    level="WARNING",
+                    file=path,
+                    line=weak_lines[0],
+                    message=(
+                        f"Possible assertion weakening in '{path}:{weak_lines[0]}': exact/value assertions "
+                        "were removed while broad existence/tautology assertions were added."
+                    ),
+                    remediation_hint=(
+                        "Prefer exact value/equality assertions (`assertEqual`, `==`, `toBe`, `toEqual`) "
+                        "over broad checks like `toBeTruthy()` or `assert True`."
+                    ),
+                    escalate_to_signoff=True,
+                    owners=owners,
+                )
+            )
+
+    if len(escape_hatch_hits) > max_escape_hatches:
+        first_file, first_line, _ = escape_hatch_hits[0]
+        findings.append(
+            Finding(
+                gate=gate_name,
+                rule_id="integrity:escape-hatch-threshold",
+                level="WARNING",
+                file=first_file,
+                line=first_line,
+                message=(
+                    f"Added {len(escape_hatch_hits)} linter/type-check suppression comments "
+                    f"(threshold: {max_escape_hatches})."
+                ),
+                remediation_hint=(
+                    "Fix the root lint/type issue instead of adding `# noqa`, `# type: ignore`, "
+                    "`eslint-disable`, or `@SuppressWarnings`."
+                ),
+                escalate_to_signoff=True,
+                metadata={"hits": [{"file": f, "line": ln} for f, ln, _ in escape_hatch_hits]},
+            )
+        )
+
+    errors = sum(1 for f in findings if f.level == "ERROR")
+    warnings = sum(1 for f in findings if f.level == "WARNING")
+    status = "fail" if errors else ("warn" if warnings else "pass")
+    return GateResult(
+        gate=gate_name,
+        status=status,
+        findings=findings,
+        summary=f"Checked protected paths & test integrity: {errors} error(s), {warnings} warning(s).",
+        metadata={
+            "policy_modified_in_diff": policy.policy_modified_in_diff,
+            "escape_hatch_additions": len(escape_hatch_hits),
+        },
+    )

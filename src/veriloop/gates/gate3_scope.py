@@ -1,0 +1,265 @@
+"""Gate 3: Blast radius, new third-party dependencies (7 manifests), and formatting noise."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from veriloop.config import PolicyBundle, match_any_glob
+from veriloop.gates.base import Finding, GateResult
+from veriloop.git_utils import DiffFile, read_file_at_ref, ref_exists
+
+_DEP_MANIFEST_NAMES = {
+    "package.json",
+    "pyproject.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "Cargo.toml",
+}
+
+
+def _is_requirements_file(filename: str) -> bool:
+    return filename.startswith("requirements") and filename.endswith(".txt")
+
+
+def _extract_new_deps_package_json(repo_root: Path, diff_file: DiffFile, base_ref: str | None) -> list[str]:
+    new_deps: list[str] = []
+    full = repo_root / diff_file.path
+    if not full.is_file():
+        return new_deps
+    try:
+        curr = json.loads(full.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return new_deps
+
+    base_data: dict[str, Any] = {}
+    if base_ref and ref_exists(repo_root, base_ref):
+        base_raw = read_file_at_ref(repo_root, base_ref, diff_file.path)
+        if base_raw:
+            try:
+                parsed = json.loads(base_raw)
+                if isinstance(parsed, dict):
+                    base_data = parsed
+            except ValueError:
+                pass
+
+    for section in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+        curr_sec = curr.get(section) or {}
+        base_sec = base_data.get(section) or {}
+        if isinstance(curr_sec, dict) and isinstance(base_sec, dict):
+            for pkg, ver in sorted(curr_sec.items()):
+                if pkg not in base_sec:
+                    new_deps.append(f"{pkg}@{ver} ({section})")
+    return new_deps
+
+
+def _extract_new_deps_from_diff(repo_root: Path, diff_file: DiffFile, base_ref: str | None) -> list[str]:
+    name = Path(diff_file.path).name
+    if name == "package.json":
+        return _extract_new_deps_package_json(repo_root, diff_file, base_ref)
+
+    deleted_text = "\n".join(line for _, line in diff_file.deleted_lines)
+    added: list[str] = []
+
+    if _is_requirements_file(name):
+        for _, raw in diff_file.added_lines:
+            line = raw.strip().split("#", 1)[0].strip()
+            if not line or line.startswith("-"):
+                continue
+            pkg = re.split(r"[<>=!~;\[\s]", line, maxsplit=1)[0]
+            if pkg and pkg not in deleted_text:
+                added.append(line)
+    elif name == "pyproject.toml":
+        for _, raw in diff_file.added_lines:
+            m = re.match(r"""^\s*["']([A-Za-z0-9_.-]+(?:\[[^\]]+\])?(?:\s*[<>=!~][^"']*)?)["']\s*,?\s*$""", raw)
+            if m:
+                spec = m.group(1).strip()
+                pkg = re.split(r"[<>=!~;\[\s]", spec, maxsplit=1)[0]
+                if pkg and pkg not in deleted_text:
+                    added.append(spec)
+    elif name == "go.mod":
+        for _, raw in diff_file.added_lines:
+            m = re.match(r"^\s*(?:require\s+)?([a-zA-Z0-9._-]+/[a-zA-Z0-9._/-]+)\s+(v[0-9][^\s]*)", raw)
+            if m and m.group(1) not in deleted_text:
+                added.append(f"{m.group(1)}@{m.group(2)}")
+    elif name == "pom.xml":
+        for _, raw in diff_file.added_lines:
+            m = re.search(r"<artifactId>([^<]+)</artifactId>", raw)
+            if m and m.group(1) not in deleted_text:
+                added.append(m.group(1).strip())
+    elif name in ("build.gradle", "build.gradle.kts"):
+        for _, raw in diff_file.added_lines:
+            m = re.search(
+                r"""\b(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s*\(?\s*["']([^"']+)["']""",
+                raw,
+            )
+            if m and m.group(1) not in deleted_text:
+                added.append(m.group(1).strip())
+    elif name == "Cargo.toml":
+        for _, raw in diff_file.added_lines:
+            m = re.match(r"""^\s*([A-Za-z0-9_-]+)\s*=\s*(?:["']([^"']+)["']|\{)""", raw)
+            if m and m.group(1) not in ("name", "version", "edition", "license", "description", "readme"):
+                if m.group(1) not in deleted_text:
+                    ver = f"@{m.group(2)}" if m.group(2) else ""
+                    added.append(f"{m.group(1)}{ver}")
+    return added
+
+
+def _module_bucket(rel_path: str, policy: PolicyBundle) -> str:
+    modules = (policy.architecture or {}).get("modules", []) or []
+    for mod in modules:
+        if isinstance(mod, dict) and match_any_glob(rel_path, [str(p) for p in mod.get("paths", [])]):
+            return str(mod.get("name", "unknown"))
+    parts = rel_path.split("/")
+    return parts[0] if len(parts) > 1 else "(root)"
+
+
+def run_gate3(
+    repo_root: Path,
+    policy: PolicyBundle,
+    changes: list[DiffFile],
+    *,
+    base_ref: str | None = None,
+) -> GateResult:
+    """Execute Gate 3: Blast radius, new third-party dependencies, and whitespace-only churn."""
+    gate_name = "gate-3-scope"
+    scope_cfg = (policy.architecture or {}).get("scope_guard", {}) or {}
+    max_files = int(scope_cfg.get("max_files_changed_warn", 20))
+    max_lines = int(scope_cfg.get("max_lines_changed_warn", 800))
+    max_modules = int(scope_cfg.get("max_unrelated_modules_warn", 3))
+    flag_new_deps = bool(scope_cfg.get("flag_new_dependencies", True))
+
+    findings: list[Finding] = []
+    module_counts: Counter[str] = Counter()
+    total_added = 0
+    total_deleted = 0
+    new_deps_all: list[tuple[str, str]] = []
+    formatting_files: list[str] = []
+
+    for diff_file in changes:
+        total_added += len(diff_file.added_lines)
+        total_deleted += len(diff_file.deleted_lines)
+        module_counts[_module_bucket(diff_file.path, policy)] += 1
+
+        # New dependency detection
+        fname = Path(diff_file.path).name
+        if flag_new_deps and (fname in _DEP_MANIFEST_NAMES or _is_requirements_file(fname)):
+            for dep in _extract_new_deps_from_diff(repo_root, diff_file, base_ref):
+                new_deps_all.append((diff_file.path, dep))
+
+        # Formatting-only noise detection
+        if diff_file.status == "M" and (len(diff_file.added_lines) + len(diff_file.deleted_lines)) >= 6:
+            del_norm = [txt.strip() for _, txt in diff_file.deleted_lines if txt.strip()]
+            add_norm = [txt.strip() for _, txt in diff_file.added_lines if txt.strip()]
+            if del_norm and del_norm == add_norm:
+                formatting_files.append(diff_file.path)
+
+    total_lines = total_added + total_deleted
+    if len(changes) > max_files:
+        findings.append(
+            Finding(
+                gate=gate_name,
+                rule_id="scope:blast-radius-files",
+                level="WARNING",
+                file=".",
+                line=1,
+                message=f"Change touches {len(changes)} files (warning threshold: {max_files}).",
+                remediation_hint="Split unrelated refactors into separate focused commits/PRs or confirm during sign-off.",
+                escalate_to_signoff=True,
+                metadata={"module_heatmap": dict(module_counts)},
+            )
+        )
+
+    if total_lines > max_lines:
+        findings.append(
+            Finding(
+                gate=gate_name,
+                rule_id="scope:blast-radius-lines",
+                level="WARNING",
+                file=".",
+                line=1,
+                message=(
+                    f"Change size is {total_lines} lines (+{total_added}/-{total_deleted}; "
+                    f"warning threshold: {max_lines})."
+                ),
+                remediation_hint="Keep tasks scoped cleanly; confirm large diffs explicitly in sign-off.",
+                escalate_to_signoff=True,
+            )
+        )
+
+    if len(module_counts) > max_modules:
+        findings.append(
+            Finding(
+                gate=gate_name,
+                rule_id="scope:cross-module-spread",
+                level="WARNING",
+                file=".",
+                line=1,
+                message=(
+                    f"Changes span {len(module_counts)} distinct modules/areas "
+                    f"({', '.join(sorted(module_counts))}; threshold: {max_modules})."
+                ),
+                remediation_hint="Verify no unrelated modules were refactored outside the task scope.",
+                escalate_to_signoff=True,
+                metadata={"module_heatmap": dict(module_counts)},
+            )
+        )
+
+    if new_deps_all:
+        by_manifest: dict[str, list[str]] = {}
+        for mf, dep in new_deps_all:
+            by_manifest.setdefault(mf, []).append(dep)
+        for mf, deps in sorted(by_manifest.items()):
+            findings.append(
+                Finding(
+                    gate=gate_name,
+                    rule_id="scope:new-dependencies",
+                    level="WARNING",
+                    file=mf,
+                    line=1,
+                    message=f"New third-party dependencies added in '{mf}': {', '.join(deps)}.",
+                    remediation_hint=(
+                        "Confirm every newly added dependency is vetted, necessary, and approved during sign-off."
+                    ),
+                    escalate_to_signoff=True,
+                    owners=policy.resolve_owners(mf),
+                    metadata={"dependencies": deps},
+                )
+            )
+
+    for fmt_file in formatting_files:
+        findings.append(
+            Finding(
+                gate=gate_name,
+                rule_id="scope:formatting-only-churn",
+                level="WARNING",
+                file=fmt_file,
+                line=1,
+                message=f"'{fmt_file}' appears to contain whitespace/formatting-only churn.",
+                remediation_hint="Revert formatting-only edits on unrelated files to keep diff noise low and preserve git blame.",
+                escalate_to_signoff=True,
+            )
+        )
+
+    status = "warn" if findings else "pass"
+    return GateResult(
+        gate=gate_name,
+        status=status,
+        findings=findings,
+        summary=(
+            f"{len(changes)} file(s), +{total_added}/-{total_deleted} lines, "
+            f"{len(module_counts)} module(s), {len(new_deps_all)} new dep(s)."
+        ),
+        metadata={
+            "files_changed": len(changes),
+            "lines_added": total_added,
+            "lines_deleted": total_deleted,
+            "module_heatmap": dict(module_counts),
+            "new_dependencies": [{"manifest": m, "package": d} for m, d in new_deps_all],
+        },
+    )

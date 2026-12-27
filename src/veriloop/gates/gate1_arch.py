@@ -1,0 +1,221 @@
+"""Gate 1: Architecture dependency boundaries, circular dependencies, and top-level dirs."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from veriloop.adapters import get_registered_adapters
+from veriloop.config import ARCH_REL_PATH, PolicyBundle, match_any_glob
+from veriloop.gates.base import Finding, GateResult
+from veriloop.git_utils import DiffFile, list_top_level_dirs, list_tracked_and_untracked_files, to_posix
+
+
+def _resolve_module(rel_path: str, modules: list[dict[str, Any]]) -> dict[str, Any] | None:
+    posix = to_posix(rel_path)
+    for mod in modules:
+        patterns = [str(p) for p in mod.get("paths", [])]
+        if patterns and match_any_glob(posix, patterns):
+            return mod
+    return None
+
+
+def _find_cycles(graph: dict[str, set[str]]) -> list[list[str]]:
+    """Find elementary directed cycles between modules via deterministic DFS."""
+    visited: set[str] = set()
+    in_stack: set[str] = set()
+    stack: list[str] = []
+    cycles: list[list[str]] = []
+    seen_canonical: set[tuple[str, ...]] = set()
+
+    def dfs(node: str) -> None:
+        visited.add(node)
+        in_stack.add(node)
+        stack.append(node)
+        for nxt in sorted(graph.get(node, ())):
+            if nxt not in visited:
+                dfs(nxt)
+            elif nxt in in_stack:
+                idx = stack.index(nxt)
+                cyc = stack[idx:]
+                # Canonicalize rotation so A->B->A is reported once
+                min_pos = min(range(len(cyc)), key=lambda i: cyc[i])
+                canon = tuple(cyc[min_pos:] + cyc[:min_pos])
+                if canon not in seen_canonical:
+                    seen_canonical.add(canon)
+                    cycles.append(list(canon) + [canon[0]])
+        stack.pop()
+        in_stack.remove(node)
+
+    for node in sorted(graph):
+        if node not in visited:
+            dfs(node)
+    return cycles
+
+
+def run_gate1(
+    repo_root: Path,
+    policy: PolicyBundle,
+    changes: list[DiffFile],
+    *,
+    mode: str = "fast",
+    all_files: list[str] | None = None,
+) -> GateResult:
+    """Execute Gate 1 (Architecture boundaries + cycles + registered top-level dirs)."""
+    gate_name = "gate-1-architecture"
+    arch = policy.architecture
+    if not arch:
+        return GateResult(
+            gate=gate_name,
+            status="skipped",
+            summary=f"Skipped (no {ARCH_REL_PATH} configured; tier={policy.tier}).",
+        )
+
+    repo_files = all_files if all_files is not None else list_tracked_and_untracked_files(repo_root)
+    findings: list[Finding] = []
+    metadata: dict[str, Any] = {"adapters": []}
+
+    # 1. Check unregistered top-level directories
+    registered_dirs = {str(d).strip("/") for d in arch.get("registered_top_dirs", []) if str(d).strip()}
+    if registered_dirs:
+        if mode == "full":
+            dirs_to_check = list_top_level_dirs(repo_root, repo_files)
+        else:
+            dirs_to_check = list_top_level_dirs(
+                repo_root, [c.path for c in changes if not c.is_deleted]
+            )
+        for top_dir in sorted(dirs_to_check):
+            if top_dir not in registered_dirs:
+                findings.append(
+                    Finding(
+                        gate=gate_name,
+                        rule_id="arch:unregistered-top-dir",
+                        level="WARNING",
+                        file=f"{top_dir}/",
+                        line=1,
+                        message=f"Top-level directory '{top_dir}/' is not registered in architecture.yaml.",
+                        remediation_hint=(
+                            f"Move files into an existing module or explicitly register '{top_dir}' "
+                            f"under `registered_top_dirs` in {ARCH_REL_PATH} after human confirmation."
+                        ),
+                        related_docs=[ARCH_REL_PATH],
+                        escalate_to_signoff=True,
+                        owners=policy.resolve_owners(f"{top_dir}/"),
+                    )
+                )
+
+    # 2. Extract imports via registered LanguageAdapters & check module boundaries
+    modules = [m for m in arch.get("modules", []) if isinstance(m, dict)]
+    if not modules:
+        status = "warn" if findings else "pass"
+        return GateResult(
+            gate=gate_name,
+            status=status,
+            findings=findings,
+            summary="No module boundaries configured; checked top-level directories only.",
+            metadata=metadata,
+        )
+
+    changed_existing = [c.path for c in changes if not c.is_deleted and (repo_root / c.path).is_file()]
+    # In fast mode scan full repo for small/medium projects (<=300 source files) so cycles are caught,
+    # while only flagging boundary errors on changed files unless mode == 'full'.
+    scan_all_for_graph = mode == "full" or len(repo_files) <= 300
+    scan_targets = repo_files if scan_all_for_graph else changed_existing
+    report_scope = set(repo_files) if mode == "full" else set(changed_existing)
+
+    module_graph: dict[str, set[str]] = defaultdict(set)
+    edge_sample: dict[tuple[str, str], tuple[str, int, str]] = {}
+
+    for adapter in get_registered_adapters():
+        if not adapter.supports(scan_targets):
+            continue
+        scan_res = adapter.extract_imports(repo_root, scan_targets, repo_files)
+        metadata["adapters"].append(
+            {
+                "name": scan_res.adapter_name,
+                "mode": scan_res.mode,
+                "edges": len(scan_res.edges),
+                "notes": scan_res.notes,
+            }
+        )
+        for edge in scan_res.edges:
+            src_mod = _resolve_module(edge.source_file, modules)
+            dst_mod = _resolve_module(edge.target_file, modules)
+            if not src_mod or not dst_mod:
+                continue
+            src_name = str(src_mod.get("name", ""))
+            dst_name = str(dst_mod.get("name", ""))
+            if not src_name or not dst_name or src_name == dst_name:
+                continue
+
+            module_graph[src_name].add(dst_name)
+            edge_sample.setdefault((src_name, dst_name), (edge.source_file, edge.line, edge.raw_import))
+
+            allowed = {str(a) for a in src_mod.get("allow_imports_from", [])}
+            if dst_name not in allowed and edge.source_file in report_scope:
+                related = [ARCH_REL_PATH]
+                adr_doc = src_mod.get("adr")
+                if isinstance(adr_doc, str) and adr_doc.strip():
+                    related.append(adr_doc.strip())
+                adr_hint = f" See {adr_doc} and {ARCH_REL_PATH}." if adr_doc else f" See {ARCH_REL_PATH}."
+                findings.append(
+                    Finding(
+                        gate=gate_name,
+                        rule_id=f"arch:no-{src_name}-to-{dst_name}",
+                        level="ERROR",
+                        file=edge.source_file,
+                        line=edge.line,
+                        message=(
+                            f"Module '{src_name}' must not import from '{dst_name}' "
+                            f"({edge.raw_import} -> {edge.target_file})."
+                        ),
+                        remediation_hint=(
+                            f"Invert the dependency using an interface/port in '{src_name}' or move shared "
+                            f"logic to an allowed module ({', '.join(sorted(allowed)) or 'none'}).{adr_hint}"
+                        ),
+                        related_docs=related,
+                        escalate_to_signoff=False,
+                        owners=policy.resolve_owners(edge.source_file),
+                    )
+                )
+
+    # 3. Circular module dependency detection
+    for cycle in _find_cycles(module_graph):
+        pair = (cycle[0], cycle[1])
+        sample_file, sample_line, _ = edge_sample.get(pair, (ARCH_REL_PATH, 1, ""))
+        if mode == "fast" and report_scope and not any(
+            edge_sample.get((cycle[i], cycle[i + 1]), ("", 0, ""))[0] in report_scope
+            for i in range(len(cycle) - 1)
+        ):
+            continue
+        chain = " -> ".join(cycle)
+        findings.append(
+            Finding(
+                gate=gate_name,
+                rule_id="arch:circular-module-dependency",
+                level="ERROR",
+                file=sample_file,
+                line=sample_line,
+                message=f"Circular module dependency detected: {chain}.",
+                remediation_hint=(
+                    f"Break the cycle ({chain}) by extracting shared types/interfaces into a lower layer "
+                    f"allowed by {ARCH_REL_PATH}."
+                ),
+                related_docs=[ARCH_REL_PATH],
+                escalate_to_signoff=False,
+                owners=policy.resolve_owners(sample_file),
+            )
+        )
+
+    errors = sum(1 for f in findings if f.level == "ERROR")
+    warnings = sum(1 for f in findings if f.level == "WARNING")
+    status = "fail" if errors else ("warn" if warnings else "pass")
+    adapter_summary = ", ".join(f"{a['name']}({a['mode']})" for a in metadata["adapters"]) or "none"
+    return GateResult(
+        gate=gate_name,
+        status=status,
+        findings=findings,
+        summary=f"Checked module boundaries & cycles ({adapter_summary}): {errors} error(s), {warnings} warning(s).",
+        metadata=metadata,
+    )

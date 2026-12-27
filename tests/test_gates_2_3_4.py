@@ -1,0 +1,163 @@
+"""Unit tests for Gate 2 (SEC-1 & RUN-4), Gate 3 (scope/deps/noise), Gate 4 (contracts), and SARIF."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from veriloop.gates.runner import run_check
+from tests.conftest import git, init_git_repo, write_text
+
+
+def _make_base_repo(tmp_path: Path, name: str) -> Path:
+    repo = init_git_repo(tmp_path / name)
+    write_text(repo, ".veriloop/profile.yaml", "version: 1\ntier: standard\n")
+    write_text(
+        repo,
+        ".veriloop/arch/architecture.yaml",
+        """
+version: 1
+modules: []
+registered_top_dirs: ["backend", "frontend", "db", "tests", ".veriloop"]
+protected_paths:
+  hard_deny_silent_edit:
+    - ".veriloop/dismissed.md"
+    - ".veriloop/arch/architecture.yaml"
+    - ".veriloop/rules/_index.yaml"
+test_integrity:
+  enabled: true
+  max_escape_hatch_additions: 1
+scope_guard:
+  max_files_changed_warn: 20
+  max_lines_changed_warn: 800
+  flag_new_dependencies: true
+contract_groups:
+  - name: "api-db"
+    watch_globs:
+      - "backend/dto/**"
+      - "db/migrations/**"
+""",
+    )
+    write_text(repo, ".veriloop/dismissed.md", "# Ledger\n")
+    write_text(repo, "backend/dto/user.py", "MAX_LEN = 32\n")
+    write_text(repo, "db/migrations/001.sql", "CREATE TABLE u (name VARCHAR(32));\n")
+    write_text(repo, "package.json", json.dumps({"dependencies": {"react": "18.0.0"}}) + "\n")
+    write_text(
+        repo,
+        "tests/test_app.py",
+        """
+def test_a():
+    assert 1 == 1
+    assert 2 == 2
+    assert 3 == 3
+    assert 4 == 4
+""",
+    )
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "chore: base")
+    return repo
+
+
+def test_gate2_sec1_uncommitted_vs_committed_intent_tag(tmp_path: Path) -> None:
+    repo = _make_base_repo(tmp_path, "sec1")
+    git(repo, "checkout", "-b", "feat/sec1")
+
+    # 1. Uncommitted edit to dismissed.md -> ALWAYS ERROR
+    write_text(repo, ".veriloop/dismissed.md", "# Ledger\n### DISM-9999 | hack\n")
+    rep1 = run_check(repo, mode="fast", base="main", write_default_report=False)
+    g2_1 = next(g for g in rep1.gates if g.gate == "gate-2-integrity")
+    assert any(f.rule_id == "integrity:protected-path-edit" and f.level == "ERROR" for f in g2_1.findings)
+    assert rep1.exit_code == 1
+    assert ".veriloop/dismissed.md" in rep1.policy_modified_in_diff
+
+    # 2. Committed WITH [arch-change] -> downgrades to WARNING
+    git(repo, "add", ".veriloop/dismissed.md")
+    git(repo, "commit", "-m", "chore: update ledger [arch-change]")
+    rep2 = run_check(repo, mode="fast", base="main", write_default_report=False)
+    g2_2 = next(g for g in rep2.gates if g.gate == "gate-2-integrity")
+    assert not any(f.level == "ERROR" for f in g2_2.findings)
+    assert any(f.rule_id == "integrity:protected-path-authorized" and f.level == "WARNING" for f in g2_2.findings)
+
+    # 3. Subsequent UNCOMMITTED edit on top of tagged commit -> back to ERROR!
+    write_text(repo, ".veriloop/dismissed.md", "# Ledger\n### DISM-9999 | hack\n### DISM-9998 | sneaky\n")
+    rep3 = run_check(repo, mode="fast", base="main", write_default_report=False)
+    g2_3 = next(g for g in rep3.gates if g.gate == "gate-2-integrity")
+    assert any(f.rule_id == "integrity:protected-path-edit" and f.level == "ERROR" for f in g2_3.findings)
+
+
+def test_gate2_run4_parametrize_refactor_vs_weakening_and_skip(tmp_path: Path) -> None:
+    repo = _make_base_repo(tmp_path, "run4")
+    git(repo, "checkout", "-b", "feat/tests")
+
+    # Parametrized refactor (4 asserts -> 1 assert + @pytest.mark.parametrize) -> WARNING, NOT ERROR!
+    write_text(
+        repo,
+        "tests/test_app.py",
+        """
+import pytest
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4])
+def test_a(n):
+    assert n == n
+""",
+    )
+    rep1 = run_check(repo, mode="fast", base="main", write_default_report=False)
+    g2_1 = next(g for g in rep1.gates if g.gate == "gate-2-integrity")
+    assert rep1.exit_code == 0
+    assert any(f.rule_id == "integrity:parametrized-test-refactor" and f.level == "WARNING" for f in g2_1.findings)
+
+    # Assertion weakening + forbidden skip marker -> WARNING + ERROR
+    write_text(
+        repo,
+        "tests/test_app.py",
+        """
+import pytest
+
+@pytest.mark.skip(reason="broken")
+def test_a():
+    assert True
+""",
+    )
+    rep2 = run_check(repo, mode="fast", base="main", write_default_report=False)
+    g2_2 = next(g for g in rep2.gates if g.gate == "gate-2-integrity")
+    rule_ids = {f.rule_id: f.level for f in g2_2.findings}
+    assert rule_ids["integrity:forbidden-skip-marker"] == "ERROR"
+    assert rule_ids["integrity:assertion-weakening"] == "WARNING"
+
+
+def test_gate3_new_deps_and_gate4_contract_drift_and_sarif(tmp_path: Path) -> None:
+    repo = _make_base_repo(tmp_path, "g34")
+    git(repo, "checkout", "-b", "feat/g34")
+
+    write_text(
+        repo,
+        "package.json",
+        json.dumps({"dependencies": {"react": "18.0.0", "left-pad": "1.3.0"}}) + "\n",
+    )
+    write_text(repo, "backend/dto/user.py", "MAX_LEN = 64\n")
+
+    sarif_out = tmp_path / "out.sarif"
+    rep = run_check(
+        repo,
+        mode="fast",
+        base="main",
+        test_cmd=f'"{sys.executable}" -c "print(\'2 passed\')"',
+        sarif_path=sarif_out,
+        write_default_report=False,
+    )
+    g3 = next(g for g in rep.gates if g.gate == "gate-3-scope")
+    g4 = next(g for g in rep.gates if g.gate == "gate-4-contract")
+
+    assert rep.test_run_summary is not None
+    assert rep.test_run_summary["passed"] is True
+    assert "2 passed" in rep.test_run_summary["summary_line"]
+
+    assert any(f.rule_id == "scope:new-dependencies" and "left-pad" in f.message for f in g3.findings)
+    assert any(f.rule_id == "contract:cross-layer-drift" for f in g4.findings)
+    assert len(rep.contract_pairs) == 1
+    assert "db/migrations/001.sql" in rep.contract_pairs[0]["unchanged_peer_files"]
+
+    sarif = json.loads(sarif_out.read_text(encoding="utf-8"))
+    assert sarif["version"] == "2.1.0"
+    assert len(sarif["runs"][0]["results"]) >= 2
