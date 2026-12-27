@@ -5,7 +5,7 @@ Thank you for helping improve `veriloop`!
 ## Local Development Setup
 
 ```bash
-git clone https://github.com/veriloop-dev/veriloop.git
+git clone https://github.com/Run-0/veriloop.git
 cd veriloop
 python -m venv .venv
 # Activate .venv, then:

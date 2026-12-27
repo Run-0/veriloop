@@ -5,8 +5,8 @@
   "author": {
     "name": "Veriloop Contributors"
   },
-  "homepage": "https://github.com/veriloop-dev/veriloop",
-  "repository": "https://github.com/veriloop-dev/veriloop",
+  "homepage": "https://github.com/Run-0/veriloop",
+  "repository": "https://github.com/Run-0/veriloop",
   "license": "MIT",
   "skills": "./skills",
   "agents": "./agents"

@@ -35,9 +35,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/veriloop-dev/veriloop"
-Repository = "https://github.com/veriloop-dev/veriloop"
-Issues = "https://github.com/veriloop-dev/veriloop/issues"
+Homepage = "https://github.com/Run-0/veriloop"
+Repository = "https://github.com/Run-0/veriloop"
+Issues = "https://github.com/Run-0/veriloop/issues"
 
 [project.scripts]
 veriloop = "veriloop.cli:main"

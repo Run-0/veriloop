@@ -241,7 +241,7 @@ def test_incremental_two_round_review_and_pr_comment_anti_422(tmp_path: Path) ->
 
     # Anti-422 check: service.py:1 is in diff -> inline comment; schema.sql:1 is NOT in diff -> promoted to body!
     pr_payload = build_pr_review_payload(
-        repo, rep1, base_ref="main", mode="comment", repo_slug="veriloop-dev/veriloop"
+        repo, rep1, base_ref="main", mode="comment", repo_slug="Run-0/veriloop"
     )
     assert REVIEW_MARKER in pr_payload["body"]
     assert pr_payload["meta"]["in_diff_count"] == 1

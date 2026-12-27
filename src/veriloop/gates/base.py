@@ -170,7 +170,7 @@ class CheckReport:
                         "driver": {
                             "name": "veriloop",
                             "version": __version__,
-                            "informationUri": "https://github.com/veriloop-dev/veriloop",
+                            "informationUri": "https://github.com/Run-0/veriloop",
                             "rules": list(rules_map.values()),
                         }
                     },

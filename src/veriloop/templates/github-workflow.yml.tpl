@@ -16,7 +16,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: veriloop-dev/veriloop@v0.1.0
+      - uses: Run-0/veriloop@v0.1.0
         with:
           mode: full
           base: origin/${{ github.base_ref }}

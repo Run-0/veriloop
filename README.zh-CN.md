@@ -36,7 +36,7 @@ veriloop init --tier standard --with-claude --with-hook
 | **Antigravity** | 根目录 `plugin.json` + 跨平台 `hooks.json`（`veriloop hook`）+ `rules/AGENTS.md` + `skills/` + `agents/` |
 | **Claude Code** | `.claude-plugin/plugin.json` + `CLAUDE.md` 指针（`veriloop init --with-claude`），复用同一套 `skills/` 与 `agents/` |
 | **Codex CLI / Cursor / Windsurf / Copilot / Gemini CLI** | 统一读取 `AGENTS.md` + 开放 `SKILL.md` 规范技能 + 独立 `veriloop` CLI |
-| **GitHub Actions（零密钥默认模式）** | `uses: veriloop-dev/veriloop@v0.1.0`（`action.yml`，默认零密钥确定性门禁，按需开启 AI 评审） |
+| **GitHub Actions（零密钥默认模式）** | `uses: Run-0/veriloop@v0.1.0`（`action.yml`，默认零密钥确定性门禁，按需开启 AI 评审） |
 
 ## 三档渐进复杂度
 

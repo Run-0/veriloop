@@ -36,7 +36,7 @@ veriloop init --tier standard --with-claude --with-hook
 | **Antigravity** | Root `plugin.json` + `hooks.json` (`veriloop hook`) + `rules/AGENTS.md` + `skills/` + `agents/` |
 | **Claude Code** | `.claude-plugin/plugin.json` + `CLAUDE.md` pointer (`veriloop init --with-claude`) reusing `skills/` & `agents/` |
 | **Codex CLI / Cursor / Windsurf / Copilot / Gemini CLI** | Standard `AGENTS.md` + open `SKILL.md` skills + standalone `veriloop` CLI |
-| **GitHub Actions (Zero Secrets)** | `uses: veriloop-dev/veriloop@v0.1.0` (`action.yml`, deterministic check by default + opt-in AI review) |
+| **GitHub Actions (Zero Secrets)** | `uses: Run-0/veriloop@v0.1.0` (`action.yml`, deterministic check by default + opt-in AI review) |
 
 ## Progressive 3-Tier Model
 

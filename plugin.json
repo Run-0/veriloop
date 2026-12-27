@@ -5,12 +5,12 @@
   "version": "0.1.0",
   "author": {
     "name": "Veriloop Contributors",
-    "url": "https://github.com/veriloop-dev/veriloop"
+    "url": "https://github.com/Run-0/veriloop"
   },
-  "homepage": "https://github.com/veriloop-dev/veriloop",
+  "homepage": "https://github.com/Run-0/veriloop",
   "repository": {
     "type": "git",
-    "url": "https://github.com/veriloop-dev/veriloop"
+    "url": "https://github.com/Run-0/veriloop"
   },
   "suggestedPrompts": [
     "Bootstrap veriloop in this repository with standard tier",
