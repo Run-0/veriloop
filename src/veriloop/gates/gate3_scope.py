@@ -126,51 +126,150 @@ def _collect_pyproject_deps(data: dict[str, Any]) -> dict[str, str]:
     return deps
 
 
-def _extract_new_deps_pyproject_regex(diff_file: DiffFile) -> list[str]:
-    deleted_pkgs: set[str] = set()
-    for _, raw in diff_file.deleted_lines:
-        m = re.match(r"""^\s*["']([A-Za-z0-9_.-]+(?:\[[^\]]+\])?(?:\s*[<>=!~][^"']*)?)["']\s*,?\s*$""", raw)
-        if m:
-            pkg = _extract_pep508_name(m.group(1))
+def _strip_toml_comment(line: str) -> str:
+    quote: str | None = None
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            out.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "#":
+            break
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _collect_pyproject_deps_from_text(text: str) -> dict[str, str]:
+    """Pure-stdlib section-aware `pyproject.toml` dependency parser (Python 3.10 fallback)."""
+    deps: dict[str, str] = {}
+    section = ""
+    active_list_label: str | None = None
+    bracket_depth = 0
+
+    def _consume_list_fragment(fragment: str, label: str) -> int:
+        for m in re.finditer(r"""(?:"([^"]+)"|'([^']+)')""", fragment):
+            raw_spec = (m.group(1) or m.group(2) or "").strip()
+            pkg = _extract_pep508_name(raw_spec)
             if pkg:
-                deleted_pkgs.add(pkg)
-    added: list[str] = []
-    for _, raw in diff_file.added_lines:
-        m = re.match(r"""^\s*["']([A-Za-z0-9_.-]+(?:\[[^\]]+\])?(?:\s*[<>=!~][^"']*)?)["']\s*,?\s*$""", raw)
-        if m:
-            spec = m.group(1).strip()
-            pkg = _extract_pep508_name(spec)
-            if pkg and pkg not in deleted_pkgs:
-                added.append(spec)
-    return added
+                deps.setdefault(pkg, f"{raw_spec} ({label})")
+        # Track bracket nesting outside quoted strings to know when the array closes
+        depth_delta = 0
+        q: str | None = None
+        i = 0
+        while i < len(fragment):
+            ch = fragment[i]
+            if q is not None:
+                if ch == "\\" and q == '"' and i + 1 < len(fragment):
+                    i += 2
+                    continue
+                if ch == q:
+                    q = None
+            elif ch in ('"', "'"):
+                q = ch
+            elif ch == "[":
+                depth_delta += 1
+            elif ch == "]":
+                depth_delta -= 1
+            i += 1
+        return depth_delta
+
+    for raw_line in text.splitlines():
+        line = _strip_toml_comment(raw_line).strip()
+        if not line:
+            continue
+
+        if active_list_label is not None:
+            bracket_depth += _consume_list_fragment(line, active_list_label)
+            if bracket_depth <= 0:
+                active_list_label = None
+                bracket_depth = 0
+            continue
+
+        sec_m = re.match(r"^\[([^\[\]]+)\]\s*$", line)
+        if sec_m:
+            section = sec_m.group(1).strip().strip('"').strip("'")
+            continue
+
+        if "=" not in line:
+            continue
+        key_raw, val_raw = line.split("=", 1)
+        key = key_raw.strip().strip('"').strip("'")
+        val = val_raw.strip()
+
+        list_label: str | None = None
+        if section == "project" and key == "dependencies":
+            list_label = "dependencies"
+        elif section == "project.optional-dependencies":
+            list_label = f"optional-dependencies.{key}"
+        elif section == "dependency-groups":
+            list_label = f"dependency-groups.{key}"
+
+        if list_label is not None and val.startswith("["):
+            bracket_depth = _consume_list_fragment(val, list_label)
+            if bracket_depth > 0:
+                active_list_label = list_label
+            else:
+                bracket_depth = 0
+            continue
+
+        is_poetry_deps = section in ("tool.poetry.dependencies", "tool.poetry.dev-dependencies") or (
+            section.startswith("tool.poetry.group.") and section.endswith(".dependencies")
+        )
+        if is_poetry_deps and key:
+            pkg = _normalize_pep503(key)
+            if pkg and pkg != "python":
+                ver_m = re.match(r"""^["']([^"']+)["']$""", val)
+                ver_str = f"@{ver_m.group(1)}" if ver_m else ""
+                deps.setdefault(pkg, f"{key}{ver_str} ({section.removeprefix('tool.')})")
+
+    return deps
+
+
+def _parse_pyproject_deps(text: str) -> dict[str, str]:
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(text)
+            if isinstance(parsed, dict):
+                return _collect_pyproject_deps(parsed)
+        except ValueError:
+            pass
+    return _collect_pyproject_deps_from_text(text)
 
 
 def _extract_new_deps_pyproject_toml(
     repo_root: Path, diff_file: DiffFile, base_ref: str | None
 ) -> list[str]:
-    if tomllib is None:
-        return _extract_new_deps_pyproject_regex(diff_file)
     full = repo_root / diff_file.path
     if not full.is_file():
         return []
     try:
-        curr_data = tomllib.loads(full.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError):
-        return _extract_new_deps_pyproject_regex(diff_file)
+        curr_text = full.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
 
-    base_data: dict[str, Any] = {}
+    curr_deps = _parse_pyproject_deps(curr_text)
+    base_deps: dict[str, str] = {}
     if base_ref and ref_exists(repo_root, base_ref):
         base_raw = read_file_at_ref(repo_root, base_ref, diff_file.path)
         if base_raw:
-            try:
-                parsed = tomllib.loads(base_raw)
-                if isinstance(parsed, dict):
-                    base_data = parsed
-            except ValueError:
-                pass
+            base_deps = _parse_pyproject_deps(base_raw)
 
-    curr_deps = _collect_pyproject_deps(curr_data)
-    base_deps = _collect_pyproject_deps(base_data)
     return [curr_deps[pkg] for pkg in sorted(curr_deps) if pkg not in base_deps]
 
 

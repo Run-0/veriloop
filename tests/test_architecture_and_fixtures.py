@@ -276,24 +276,24 @@ def test_gate3_manifest_fixture_regression_suite(
             for sub in case["expect_new_substrings"]:
                 assert sub in joined, f"Expected {sub!r} in {detected!r} for {case['name']}"
 
-    # Also verify Python 3.10 regex fallback path works cleanly when tomllib is unavailable
-    repo_fb = init_git_repo(tmp_path / "g3-py310-fallback")
-    write_text(
-        repo_fb,
-        "pyproject.toml",
-        '[project]\nname = "demo"\ndependencies = [\n  "PyYAML>=6.0",\n]\n',
-    )
-    git(repo_fb, "add", "-A")
-    git(repo_fb, "commit", "-m", "base")
-    write_text(
-        repo_fb,
-        "pyproject.toml",
-        '[project]\nname = "demo"\ndependencies = [\n  "PyYAML>=6.0.2",\n  "httpx>=0.27",\n]\n',
-    )
-    diff_file = collect_changes(repo_fb, "main")[0]
+    # Verify Python 3.10 fallback path (`tomllib=None`) passes EVERY pyproject.toml fixture cleanly
     monkeypatch.setattr("veriloop.gates.gate3_scope.tomllib", None)
-    fb_deps = _extract_new_deps_from_diff(repo_fb, diff_file, "main")
-    assert fb_deps == ["httpx>=0.27"]
+    for case in fixtures["cases"]:
+        if case["file"] != "pyproject.toml":
+            continue
+        repo_fb = init_git_repo(tmp_path / f"g3-py310-{case['name']}")
+        write_text(repo_fb, "pyproject.toml", case["base"])
+        git(repo_fb, "add", "-A")
+        git(repo_fb, "commit", "-m", "base")
+        write_text(repo_fb, "pyproject.toml", case["head"])
+        diff_file = collect_changes(repo_fb, "main")[0]
+        fb_deps = _extract_new_deps_from_diff(repo_fb, diff_file, "main")
+        if case["expect_empty"]:
+            assert fb_deps == [], f"Py3.10 fallback false positive for {case['name']}: {fb_deps}"
+        else:
+            joined = "\n".join(fb_deps)
+            for sub in case["expect_new_substrings"]:
+                assert sub in joined, f"Py3.10 fallback missing {sub!r} in {fb_deps!r}"
 
 
 def test_version_consistency_and_core_module_registration() -> None:
