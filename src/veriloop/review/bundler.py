@@ -8,17 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from veriloop import __version__
-from veriloop.config import (
-    CONFIG_DIR,
-    REPORTS_DIR_REL,
-    PolicyBundle,
-    load_policy,
-    match_any_glob,
-)
+from veriloop.config import PolicyBundle, match_any_glob
+from veriloop.constants import CONFIG_DIR, REPORTS_DIR_REL
+from veriloop.context import RunContext
 from veriloop.gates.gate4_contract import run_gate4
 from veriloop.git_utils import (
     DiffFile,
-    collect_changes,
     find_repo_root,
     get_ci_pr_metadata_texts,
     get_head_sha,
@@ -26,7 +21,6 @@ from veriloop.git_utils import (
     list_tracked_and_untracked_files,
     read_file_at_ref,
     ref_exists,
-    resolve_base_ref,
     to_posix,
 )
 from veriloop.review.incremental import load_review_state
@@ -63,7 +57,7 @@ def _collect_scoped_rules_and_cards(
     changed_paths: list[str],
     base_ref: str | None,
 ) -> dict[str, Any]:
-    read_from_base = bool(policy.profile.get("review", {}).get("read_policy_from_base", True))
+    read_from_base = policy.profile_cfg.review.read_policy_from_base
     matched_rule_files: list[str] = []
     matched_tags: set[str] = set()
 
@@ -203,23 +197,21 @@ def build_bundle(
     out_path: Path | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Build an isolated read-only context bundle for `aicr` subagents or cross-model CLI."""
-    root = find_repo_root(repo_root)
-    prelim = load_policy(root, base_ref=None)
-    configured_base = str(prelim.profile.get("base_branch", "main"))
-    resolved_base = resolve_base_ref(root, explicit_base=base, configured_base=configured_base)
-
-    review_state = load_review_state(
-        root, max_retries=int(prelim.profile.get("loop", {}).get("max_auto_fix_retries", 3))
-    )
+    root_probe = find_repo_root(repo_root)
+    review_state = load_review_state(root_probe)
     incremental_from: str | None = None
     if incremental:
         last_sha = review_state.get("last_reviewed_sha")
-        if isinstance(last_sha, str) and ref_exists(root, last_sha):
+        if isinstance(last_sha, str) and ref_exists(root_probe, last_sha):
             incremental_from = last_sha
 
-    changes = collect_changes(root, resolved_base, incremental_from=incremental_from)
-    changed_paths = sorted({c.path for c in changes})
-    policy = load_policy(root, base_ref=resolved_base, changed_paths=set(changed_paths))
+    ctx = RunContext.resolve(root_probe, explicit_base=base, incremental_from=incremental_from)
+    root = ctx.repo_root
+    resolved_base = ctx.base_ref
+    changes = ctx.changes
+    changed_paths = sorted(ctx.changed_paths)
+    policy = ctx.policy
+    review_state = load_review_state(root, max_retries=policy.profile_cfg.loop.max_auto_fix_retries)
     all_files = list_tracked_and_untracked_files(root)
 
     _, contract_pairs = run_gate4(root, policy, changes, all_files=all_files)
@@ -251,7 +243,7 @@ def build_bundle(
             spec_content = "\n\n".join(pr_texts)[:20_000]
             spec_source = "ci_pr_metadata"
 
-    quick_max = int(policy.profile.get("review", {}).get("quick_mode_max_files", 3))
+    quick_max = policy.profile_cfg.review.quick_mode_max_files
     protected_touched = any(match_any_glob(p, policy.hard_deny_paths) for p in changed_paths)
     quick_eligible = (
         len(changed_paths) <= quick_max

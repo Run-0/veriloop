@@ -12,8 +12,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from veriloop.config import REPORTS_DIR_REL, load_policy
-from veriloop.git_utils import find_repo_root, resolve_base_ref
+from veriloop.constants import REPORTS_DIR_REL
+from veriloop.context import RunContext
 from veriloop.review.synthesizer import prefilter_candidates, render_report
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
@@ -203,17 +203,15 @@ def run_cross_model_review(
     out_json_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run full cross-model CLI review pipeline: Map roles -> prefilter -> falsify -> render."""
-    root = find_repo_root(repo_root)
-    prelim = load_policy(root, base_ref=None)
-    resolved_base = resolve_base_ref(
-        root, explicit_base=base, configured_base=str(prelim.profile.get("base_branch", "main"))
-    )
-    policy = load_policy(root, base_ref=resolved_base)
+    ctx = RunContext.resolve(repo_root, explicit_base=base, collect_diff=False)
+    root = ctx.repo_root
+    resolved_base = ctx.base_ref
+    policy = ctx.policy
 
-    cfg_review = policy.profile.get("review", {}) or {}
+    rev_cfg = policy.profile_cfg.review
     effective_reviewer = _resolve_trusted_cmd(
         reviewer_cmd,
-        cfg_review.get("reviewer_cmd"),
+        rev_cfg.reviewer_cmd,
         field_name="reviewer_cmd",
         profile_source=policy.profile_source,
         resolved_base=resolved_base,
@@ -225,7 +223,7 @@ def run_cross_model_review(
     effective_falsifier = (
         _resolve_trusted_cmd(
             falsifier_cmd,
-            cfg_review.get("falsifier_cmd"),
+            rev_cfg.falsifier_cmd,
             field_name="falsifier_cmd",
             profile_source=policy.profile_source,
             resolved_base=resolved_base,

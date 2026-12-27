@@ -18,6 +18,12 @@ All notable changes to `veriloop` are documented in this file.
 - **Gate 1 Fast-Mode Cycle Detection (`gate1_arch.py`)**: Tracks all import edges per `(src_module, dst_module)` pair so cycles introduced via a second file in an existing module are reliably caught in `--fast` mode.
 
 ### Changed
+- **Core Architecture Consolidation (`constants.py`, `context.py`, `sarif.py`, `config.py`, `gate2_integrity.py`, `gate3_scope.py`)**:
+  - Extracted pure-stdlib `veriloop.constants` shared by `config.py` and `hooks_cmd.py` (eliminating protected-path duplication while preserving the zero-PyYAML `<100ms` hook fast path).
+  - Extracted immutable `RunContext.resolve()` in `veriloop.context`, replacing 6 duplicated base/diff/policy initialization blocks across `gates/` and `review/`.
+  - Consolidated SARIF 2.1.0 serialization for both `veriloop check` and `aicr` into `veriloop.sarif`.
+  - Added typed `ProfileConfig` / `ReviewConfig` / `LoopConfig` / `TeamConfig` dataclasses and non-blocking `validate_profile_dict()` / `validate_architecture_dict()` config warnings surfaced in `CheckReport`.
+  - Upgraded Gate 3 `pyproject.toml` dependency parsing to stdlib `tomllib` on Python 3.11+ (with Python 3.10 fallback), hardened Gate 2 to ignore comments and string literals, added a `tests/fixtures/` regression sample library, and added CI version consistency checks across all manifests & docs.
 - **GitHub Marketplace-Ready Composite Action (`action.yml`, `.github/workflows/ci.yml`, templates)**:
   - Upgraded GitHub Actions dependencies to Node 24 releases (`actions/checkout@v6`, `actions/setup-python@v6`, `github/codeql-action/upload-sarif@v4`).
   - Isolated `veriloop` installation inside `${RUNNER_TEMP:-/tmp}/veriloop-venv` with `actions/setup-python@v6` `update-environment: false`, avoiding global `PATH`/dependency pollution and PEP 668 errors.

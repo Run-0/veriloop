@@ -53,20 +53,63 @@ def _has_tag(texts: list[str], tags: tuple[str, ...]) -> bool:
     return any(tag.lower() in joined for tag in tags)
 
 
-def _is_pure_comment_line(line: str, marker: str) -> bool:
-    stripped = line.strip()
-    if marker == "#[ignore]":
-        return False
-    return stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*") or stripped.startswith("#")
+def _strip_code_noise(line: str, *, preserve_rust_attr: bool = False) -> str:
+    """Strip quoted string literals and comments so markers inside prose/strings do not false-positive."""
+    stripped = line.lstrip()
+    if stripped.startswith("/*") or stripped.startswith("*"):
+        return ""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    quote: str | None = None
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+                out.append(" ")
+            i += 1
+            continue
+        if ch in ('"', "'", "`"):
+            quote = ch
+            out.append(" ")
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = line[i + 1]
+            if nxt == "/":
+                break
+            if nxt == "*":
+                end = line.find("*/", i + 2)
+                if end == -1:
+                    break
+                out.append(" ")
+                i = end + 2
+                continue
+        if ch == "#":
+            if preserve_rust_attr and i + 1 < n and line[i + 1] == "[":
+                out.append(ch)
+                i += 1
+                continue
+            break
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _matches_skip_marker(line_text: str, marker: str) -> bool:
-    """Match a skip marker safely (word-boundary prefix for identifier markers like `xit(`)."""
+    """Match a skip marker safely on code outside comments and string literals."""
     if not marker:
         return False
+    cleaned = _strip_code_noise(line_text, preserve_rust_attr=(marker == "#[ignore]"))
+    if not cleaned.strip():
+        return False
     if marker[0].isalnum() or marker[0] == "_":
-        return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(marker)}", line_text))
-    return marker in line_text
+        return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(marker)}", cleaned))
+    return marker in cleaned
 
 
 def run_gate2(
@@ -156,7 +199,7 @@ def run_gate2(
                 )
         elif match_any_glob(path, warn_on_edit) or (
             policy.tier == "team"
-            and policy.profile.get("team", {}).get("require_pr_for_rule_changes", True)
+            and policy.profile_cfg.team.require_pr_for_rule_changes
             and path.startswith(".veriloop/")
         ):
             findings.append(
@@ -222,7 +265,7 @@ def run_gate2(
         # Hard ERROR on forbidden skip markers added in test files
         for lineno, line_text in diff_file.added_lines:
             for marker in skip_markers:
-                if _matches_skip_marker(line_text, marker) and not _is_pure_comment_line(line_text, marker):
+                if _matches_skip_marker(line_text, marker):
                     findings.append(
                         Finding(
                             gate=gate_name,
@@ -241,10 +284,12 @@ def run_gate2(
                     )
                     break
 
-        # RUN-4 smart refactor vs assertion weakening warnings
-        deleted_asserts = sum(1 for _, txt in diff_file.deleted_lines if _ASSERTION_RE.search(txt))
-        added_asserts = sum(1 for _, txt in diff_file.added_lines if _ASSERTION_RE.search(txt))
-        added_parametrize = any(_PARAMETRIZE_RE.search(txt) for _, txt in diff_file.added_lines)
+        # RUN-4 smart refactor vs assertion weakening warnings (ignore strings & comments)
+        cleaned_deleted = [(ln, _strip_code_noise(txt)) for ln, txt in diff_file.deleted_lines]
+        cleaned_added = [(ln, _strip_code_noise(txt)) for ln, txt in diff_file.added_lines]
+        deleted_asserts = sum(1 for _, txt in cleaned_deleted if _ASSERTION_RE.search(txt))
+        added_asserts = sum(1 for _, txt in cleaned_added if _ASSERTION_RE.search(txt))
+        added_parametrize = any(_PARAMETRIZE_RE.search(txt) for _, txt in cleaned_added)
 
         if deleted_asserts >= 2 and added_asserts < deleted_asserts * 0.7:
             first_line = diff_file.added_lines[0][0] if diff_file.added_lines else 1
@@ -289,8 +334,8 @@ def run_gate2(
                     )
                 )
 
-        had_strong = any(_STRONG_ASSERT_RE.search(txt) for _, txt in diff_file.deleted_lines)
-        weak_lines = [ln for ln, txt in diff_file.added_lines if _WEAK_ASSERT_RE.search(txt)]
+        had_strong = any(_STRONG_ASSERT_RE.search(txt) for _, txt in cleaned_deleted)
+        weak_lines = [ln for ln, txt in cleaned_added if _WEAK_ASSERT_RE.search(txt)]
         if had_strong and weak_lines:
             findings.append(
                 Finding(

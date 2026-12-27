@@ -8,6 +8,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
+
 from veriloop.config import PolicyBundle, match_any_glob
 from veriloop.gates.base import Finding, GateResult
 from veriloop.git_utils import DiffFile, read_file_at_ref, ref_exists
@@ -58,30 +63,142 @@ def _extract_new_deps_package_json(repo_root: Path, diff_file: DiffFile, base_re
     return new_deps
 
 
+def _normalize_pep503(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def _extract_pep508_name(spec: str) -> str:
+    head = re.split(r"[\s\[<>=!~;@]", spec.strip(), maxsplit=1)[0]
+    return _normalize_pep503(head) if head else ""
+
+
+def _collect_pyproject_deps(data: dict[str, Any]) -> dict[str, str]:
+    deps: dict[str, str] = {}
+    project = data.get("project")
+    if isinstance(project, dict):
+        raw_deps = project.get("dependencies")
+        if isinstance(raw_deps, list):
+            for entry in raw_deps:
+                if isinstance(entry, str):
+                    pkg = _extract_pep508_name(entry)
+                    if pkg:
+                        deps.setdefault(pkg, f"{entry.strip()} (dependencies)")
+        opt_deps = project.get("optional-dependencies")
+        if isinstance(opt_deps, dict):
+            for group_name, entries in sorted(opt_deps.items()):
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if isinstance(entry, str):
+                            pkg = _extract_pep508_name(entry)
+                            if pkg:
+                                deps.setdefault(pkg, f"{entry.strip()} (optional-dependencies.{group_name})")
+
+    dep_groups = data.get("dependency-groups")
+    if isinstance(dep_groups, dict):
+        for group_name, entries in sorted(dep_groups.items()):
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, str):
+                        pkg = _extract_pep508_name(entry)
+                        if pkg:
+                            deps.setdefault(pkg, f"{entry.strip()} (dependency-groups.{group_name})")
+
+    poetry = (data.get("tool") or {}).get("poetry") if isinstance(data.get("tool"), dict) else None
+    if isinstance(poetry, dict):
+        for sec_name in ("dependencies", "dev-dependencies"):
+            sec = poetry.get(sec_name)
+            if isinstance(sec, dict):
+                for pkg_raw, ver in sorted(sec.items()):
+                    pkg = _normalize_pep503(str(pkg_raw))
+                    if pkg and pkg != "python":
+                        ver_str = f"@{ver}" if isinstance(ver, str) else ""
+                        deps.setdefault(pkg, f"{pkg_raw}{ver_str} (poetry.{sec_name})")
+        groups = poetry.get("group")
+        if isinstance(groups, dict):
+            for grp_name, grp_cfg in sorted(groups.items()):
+                sec = grp_cfg.get("dependencies") if isinstance(grp_cfg, dict) else None
+                if isinstance(sec, dict):
+                    for pkg_raw, ver in sorted(sec.items()):
+                        pkg = _normalize_pep503(str(pkg_raw))
+                        if pkg and pkg != "python":
+                            ver_str = f"@{ver}" if isinstance(ver, str) else ""
+                            deps.setdefault(pkg, f"{pkg_raw}{ver_str} (poetry.group.{grp_name})")
+    return deps
+
+
+def _extract_new_deps_pyproject_regex(diff_file: DiffFile) -> list[str]:
+    deleted_pkgs: set[str] = set()
+    for _, raw in diff_file.deleted_lines:
+        m = re.match(r"""^\s*["']([A-Za-z0-9_.-]+(?:\[[^\]]+\])?(?:\s*[<>=!~][^"']*)?)["']\s*,?\s*$""", raw)
+        if m:
+            pkg = _extract_pep508_name(m.group(1))
+            if pkg:
+                deleted_pkgs.add(pkg)
+    added: list[str] = []
+    for _, raw in diff_file.added_lines:
+        m = re.match(r"""^\s*["']([A-Za-z0-9_.-]+(?:\[[^\]]+\])?(?:\s*[<>=!~][^"']*)?)["']\s*,?\s*$""", raw)
+        if m:
+            spec = m.group(1).strip()
+            pkg = _extract_pep508_name(spec)
+            if pkg and pkg not in deleted_pkgs:
+                added.append(spec)
+    return added
+
+
+def _extract_new_deps_pyproject_toml(
+    repo_root: Path, diff_file: DiffFile, base_ref: str | None
+) -> list[str]:
+    if tomllib is None:
+        return _extract_new_deps_pyproject_regex(diff_file)
+    full = repo_root / diff_file.path
+    if not full.is_file():
+        return []
+    try:
+        curr_data = tomllib.loads(full.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return _extract_new_deps_pyproject_regex(diff_file)
+
+    base_data: dict[str, Any] = {}
+    if base_ref and ref_exists(repo_root, base_ref):
+        base_raw = read_file_at_ref(repo_root, base_ref, diff_file.path)
+        if base_raw:
+            try:
+                parsed = tomllib.loads(base_raw)
+                if isinstance(parsed, dict):
+                    base_data = parsed
+            except ValueError:
+                pass
+
+    curr_deps = _collect_pyproject_deps(curr_data)
+    base_deps = _collect_pyproject_deps(base_data)
+    return [curr_deps[pkg] for pkg in sorted(curr_deps) if pkg not in base_deps]
+
+
 def _extract_new_deps_from_diff(repo_root: Path, diff_file: DiffFile, base_ref: str | None) -> list[str]:
     name = Path(diff_file.path).name
     if name == "package.json":
         return _extract_new_deps_package_json(repo_root, diff_file, base_ref)
+    if name == "pyproject.toml":
+        return _extract_new_deps_pyproject_toml(repo_root, diff_file, base_ref)
 
     deleted_text = "\n".join(line for _, line in diff_file.deleted_lines)
     added: list[str] = []
 
     if _is_requirements_file(name):
+        deleted_req_pkgs: set[str] = set()
+        for _, raw in diff_file.deleted_lines:
+            dline = raw.strip().split("#", 1)[0].strip()
+            if dline and not dline.startswith("-"):
+                dpkg = _extract_pep508_name(dline)
+                if dpkg:
+                    deleted_req_pkgs.add(dpkg)
         for _, raw in diff_file.added_lines:
             line = raw.strip().split("#", 1)[0].strip()
             if not line or line.startswith("-"):
                 continue
-            pkg = re.split(r"[<>=!~;\[\s]", line, maxsplit=1)[0]
-            if pkg and pkg not in deleted_text:
+            pkg = _extract_pep508_name(line)
+            if pkg and pkg not in deleted_req_pkgs:
                 added.append(line)
-    elif name == "pyproject.toml":
-        for _, raw in diff_file.added_lines:
-            m = re.match(r"""^\s*["']([A-Za-z0-9_.-]+(?:\[[^\]]+\])?(?:\s*[<>=!~][^"']*)?)["']\s*,?\s*$""", raw)
-            if m:
-                spec = m.group(1).strip()
-                pkg = re.split(r"[<>=!~;\[\s]", spec, maxsplit=1)[0]
-                if pkg and pkg not in deleted_text:
-                    added.append(spec)
     elif name == "go.mod":
         for _, raw in diff_file.added_lines:
             m = re.match(r"^\s*(?:require\s+)?([a-zA-Z0-9._-]+/[a-zA-Z0-9._/-]+)\s+(v[0-9][^\s]*)", raw)

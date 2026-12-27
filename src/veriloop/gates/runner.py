@@ -10,19 +10,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-from veriloop.config import REPORTS_DIR_REL, load_policy
+from veriloop.constants import REPORTS_DIR_REL
+from veriloop.context import RunContext
 from veriloop.gates.base import CheckReport, GateResult
 from veriloop.gates.gate1_arch import run_gate1
 from veriloop.gates.gate2_integrity import run_gate2
 from veriloop.gates.gate3_scope import run_gate3
 from veriloop.gates.gate4_contract import run_gate4
 from veriloop.gates.gate5_semgrep import run_gate5
-from veriloop.git_utils import (
-    collect_changes,
-    find_repo_root,
-    list_tracked_and_untracked_files,
-    resolve_base_ref,
-)
+from veriloop.git_utils import list_tracked_and_untracked_files
 
 
 def _decode_stream_output(raw: str | bytes | None) -> str:
@@ -33,7 +29,7 @@ def _decode_stream_output(raw: str | bytes | None) -> str:
     return raw
 
 
-def _resolve_test_timeout(explicit: int | None, policy_loop_cfg: dict[str, Any] | None) -> int:
+def _resolve_test_timeout(explicit: int | None, default_timeout: int = 600) -> int:
     if explicit is not None and explicit > 0:
         return explicit
     env_raw = os.environ.get("VERILOOP_TEST_TIMEOUT", "").strip()
@@ -44,13 +40,7 @@ def _resolve_test_timeout(explicit: int | None, policy_loop_cfg: dict[str, Any] 
                 return env_val
         except ValueError:
             pass
-    try:
-        cfg_val = int((policy_loop_cfg or {}).get("test_cmd_timeout_sec", 600))
-        if cfg_val > 0:
-            return cfg_val
-    except (TypeError, ValueError):
-        pass
-    return 600
+    return default_timeout if default_timeout > 0 else 600
 
 
 def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
@@ -146,16 +136,12 @@ def run_check(
     write_default_report: bool = True,
 ) -> CheckReport:
     """Run all guardrail gates and emit structured JSON/SARIF reports."""
-    root = find_repo_root(repo_root)
-
-    # First read local profile to get default configured base_branch if `--base` omitted
-    prelim_policy = load_policy(root, base_ref=None)
-    configured_base = str(prelim_policy.profile.get("base_branch", "main"))
-    resolved_base = resolve_base_ref(root, explicit_base=base, configured_base=configured_base)
-
-    changes = collect_changes(root, resolved_base)
-    changed_paths = {c.path for c in changes}
-    policy = load_policy(root, base_ref=resolved_base, changed_paths=changed_paths)
+    ctx = RunContext.resolve(repo_root, explicit_base=base)
+    root = ctx.repo_root
+    resolved_base = ctx.base_ref
+    changes = ctx.changes
+    changed_paths = ctx.changed_paths
+    policy = ctx.policy
     all_files = list_tracked_and_untracked_files(root)
 
     g1 = run_gate1(root, policy, changes, mode=mode, all_files=all_files)
@@ -164,7 +150,7 @@ def run_check(
     g4, contract_pairs = run_gate4(root, policy, changes, all_files=all_files)
     g5 = run_gate5(root, policy, changes, mode=mode)
 
-    effective_timeout = _resolve_test_timeout(test_timeout, policy.profile.get("loop"))
+    effective_timeout = _resolve_test_timeout(test_timeout, policy.profile_cfg.loop.test_cmd_timeout_sec)
     test_summary = _run_test_command(root, test_cmd, timeout_sec=effective_timeout) if test_cmd else None
 
     report = CheckReport(
@@ -178,6 +164,7 @@ def run_check(
         gates=[g1, g2, g3, g4, g5],
         contract_pairs=contract_pairs,
         test_run_summary=test_summary,
+        config_warnings=list(policy.config_warnings),
     )
 
     report_payload = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)

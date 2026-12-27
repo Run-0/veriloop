@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from veriloop import __version__
+from veriloop.sarif import SarifItem, build_sarif_document
 
 
 @dataclass
@@ -73,6 +74,7 @@ class CheckReport:
     gates: list[GateResult]
     contract_pairs: list[dict[str, Any]] = field(default_factory=list)
     test_run_summary: dict[str, Any] | None = None
+    config_warnings: list[str] = field(default_factory=list)
     generated_at: str = field(
         default_factory=lambda: dt.datetime.now(dt.timezone.utc).isoformat()
     )
@@ -112,6 +114,7 @@ class CheckReport:
             "base_sha": self.base_sha,
             "policy_source": self.policy_source,
             "policy_modified_in_diff": self.policy_modified_in_diff,
+            "config_warnings": self.config_warnings,
             "changed_files": self.changed_files,
             "summary": {
                 "errors": self.error_count,
@@ -124,63 +127,30 @@ class CheckReport:
         }
 
     def to_sarif(self) -> dict[str, Any]:
-        """Serialize findings to valid SARIF 2.1.0."""
-        rules_map: dict[str, dict[str, Any]] = {}
-        results: list[dict[str, Any]] = []
-
+        """Serialize findings to valid SARIF 2.1.0 via the unified core serializer."""
+        items: list[SarifItem] = []
         for finding in self.all_findings:
-            if finding.rule_id not in rules_map:
-                rules_map[finding.rule_id] = {
-                    "id": finding.rule_id,
-                    "shortDescription": {"text": finding.rule_id},
-                    "help": {"text": finding.remediation_hint},
-                }
-            sarif_level = "error" if finding.level == "ERROR" else ("warning" if finding.level == "WARNING" else "note")
-            loc_file = (finding.file or "").strip()
-            if not loc_file or loc_file == ".":
-                fallback_changed = next((p for p in self.changed_files if p and p != "."), None)
-                loc_file = fallback_changed or ".veriloop/profile.yaml"
-            line_num = max(1, int(finding.line or 1))
-            results.append(
-                {
-                    "ruleId": finding.rule_id,
-                    "level": sarif_level,
-                    "message": {
-                        "text": f"{finding.message}\nRemediation: {finding.remediation_hint}"
-                    },
-                    "locations": [
-                        {
-                            "physicalLocation": {
-                                "artifactLocation": {"uri": loc_file},
-                                "region": {"startLine": line_num},
-                            }
-                        }
-                    ],
-                    "properties": {
+            sarif_level = (
+                "error"
+                if finding.level == "ERROR"
+                else ("warning" if finding.level == "WARNING" else "note")
+            )
+            items.append(
+                SarifItem(
+                    rule_id=finding.rule_id,
+                    level=sarif_level,
+                    message=f"{finding.message}\nRemediation: {finding.remediation_hint}",
+                    file=finding.file,
+                    start_line=max(1, int(finding.line or 1)),
+                    help_text=finding.remediation_hint,
+                    properties={
                         "gate": finding.gate,
                         "escalate_to_signoff": finding.escalate_to_signoff,
                         "owners": finding.owners,
                     },
-                }
+                )
             )
-
-        return {
-            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-            "version": "2.1.0",
-            "runs": [
-                {
-                    "tool": {
-                        "driver": {
-                            "name": "veriloop",
-                            "version": __version__,
-                            "informationUri": "https://github.com/Run-0/veriloop",
-                            "rules": list(rules_map.values()),
-                        }
-                    },
-                    "results": results,
-                }
-            ],
-        }
+        return build_sarif_document(items, tool_name="veriloop", fallback_files=self.changed_files)
 
     def format_terminal(self) -> str:
         lines: list[str] = [
@@ -191,6 +161,8 @@ class CheckReport:
                 "WARNING [SEC-1]: Policy file modified in current diff "
                 f"({', '.join(self.policy_modified_in_diff)}); review executed against base policy."
             )
+        for cfg_warn in self.config_warnings:
+            lines.append(f"WARNING [CONFIG]: {cfg_warn}")
         lines.append("-" * 72)
         for gate in self.gates:
             tag = gate.status.upper().ljust(7)

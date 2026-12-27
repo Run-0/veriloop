@@ -11,8 +11,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from veriloop.config import load_policy
-from veriloop.git_utils import collect_changes, find_repo_root, resolve_base_ref, to_posix
+from veriloop.context import RunContext
+from veriloop.git_utils import DiffFile, collect_changes, to_posix
 
 REVIEW_MARKER = "<!-- veriloop-review-id -->"
 
@@ -42,10 +42,11 @@ def build_pr_review_payload(
     base_ref: str | None = None,
     mode: str = "comment",
     repo_slug: str | None = None,
+    changes: list[DiffFile] | None = None,
 ) -> dict[str, Any]:
     """Build GitHub Pull Request Review payload with strict diff-hunk validation (anti-422)."""
-    changes = collect_changes(repo_root, base_ref, include_untracked=False)
-    diff_by_path = {c.path: c for c in changes}
+    diff_files = changes if changes is not None else collect_changes(repo_root, base_ref, include_untracked=False)
+    diff_by_path = {c.path: c for c in diff_files}
 
     in_diff_comments: list[dict[str, Any]] = []
     out_of_diff_findings: list[dict[str, Any]] = []
@@ -287,11 +288,9 @@ def publish_pr_review(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Publish an idempotent PR review with anti-422 diff-hunk validation."""
-    root = find_repo_root(repo_root)
-    prelim = load_policy(root, base_ref=None)
-    resolved_base = resolve_base_ref(
-        root, explicit_base=base, configured_base=str(prelim.profile.get("base_branch", "main"))
-    )
+    ctx = RunContext.resolve(repo_root, explicit_base=base, include_untracked=False)
+    root = ctx.repo_root
+    resolved_base = ctx.base_ref
     resolved_report = report_path if report_path.is_absolute() else (root / report_path)
     report = json.loads(resolved_report.read_text(encoding="utf-8", errors="replace"))
     repo_slug = os.environ.get("GITHUB_REPOSITORY")
@@ -302,6 +301,7 @@ def publish_pr_review(
         base_ref=resolved_base,
         mode=mode,
         repo_slug=repo_slug,
+        changes=ctx.changes,
     )
     if dry_run:
         return payload

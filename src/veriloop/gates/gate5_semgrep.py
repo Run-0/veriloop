@@ -61,7 +61,7 @@ def _collect_semgrep_rules(
     rule_dirs: list[str],
 ) -> tuple[list[tuple[str, str]], str]:
     """Collect Semgrep rules honoring SEC-1 base-branch reading for established repos."""
-    read_from_base = bool(policy.profile.get("review", {}).get("read_policy_from_base", True))
+    read_from_base = policy.profile_cfg.review.read_policy_from_base
     use_strict_base = bool(
         read_from_base
         and policy.base_ref

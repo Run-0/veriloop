@@ -11,90 +11,433 @@ from typing import Any
 
 import yaml
 
+from veriloop.constants import (
+    ARCH_REL_PATH,
+    CONFIG_DIR,
+    DEFAULT_FORBID_SKIP_MARKERS,
+    DEFAULT_HARD_DENY_PATHS,
+    DEFAULT_TEST_GLOBS,
+    DEFAULT_WARN_ON_EDIT_PATHS,
+    DISMISSED_REL_PATH,
+    PROFILE_REL_PATH,
+    REPORTS_DIR_REL,
+    RULES_INDEX_REL_PATH,
+)
 from veriloop.git_utils import get_ref_sha, read_file_at_ref, ref_exists, to_posix
 
-CONFIG_DIR = ".veriloop"
-PROFILE_REL_PATH = f"{CONFIG_DIR}/profile.yaml"
-ARCH_REL_PATH = f"{CONFIG_DIR}/arch/architecture.yaml"
-RULES_INDEX_REL_PATH = f"{CONFIG_DIR}/rules/_index.yaml"
-DISMISSED_REL_PATH = f"{CONFIG_DIR}/dismissed.md"
-REPORTS_DIR_REL = f"{CONFIG_DIR}/reports"
+VALID_TIERS: tuple[str, ...] = ("lite", "standard", "team")
 
-DEFAULT_HARD_DENY_PATHS: tuple[str, ...] = (
-    ".github/workflows/**",
-    ".veriloop/semgrep/**",
-    ".veriloop/profile.yaml",
-    ".veriloop/arch/architecture.yaml",
-    ".veriloop/dismissed.md",
-    ".veriloop/rules/_index.yaml",
+
+@dataclass(frozen=True)
+class ReviewConfig:
+    quick_mode_max_files: int = 3
+    read_policy_from_base: bool = True
+    max_inline_comments: int = 10
+    confidence_inline_threshold: int = 80
+    p0_p1_confidence_floor: int = 65
+    confidence_collapse_floor: int = 50
+    reviewer_cmd: str | None = None
+    falsifier_cmd: str | None = None
+
+
+@dataclass(frozen=True)
+class LoopConfig:
+    max_auto_fix_retries: int = 3
+    test_cmd_timeout_sec: int = 600
+
+
+@dataclass(frozen=True)
+class TeamConfig:
+    codeowners_path: str = ".github/CODEOWNERS"
+    require_pr_for_rule_changes: bool = True
+
+
+@dataclass(frozen=True)
+class ProfileConfig:
+    version: int = 1
+    tier: str = "lite"
+    base_branch: str = "main"
+    review: ReviewConfig = field(default_factory=ReviewConfig)
+    loop: LoopConfig = field(default_factory=LoopConfig)
+    team: TeamConfig = field(default_factory=TeamConfig)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "tier": self.tier,
+            "base_branch": self.base_branch,
+            "review": {
+                "quick_mode_max_files": self.review.quick_mode_max_files,
+                "read_policy_from_base": self.review.read_policy_from_base,
+                "max_inline_comments": self.review.max_inline_comments,
+                "confidence_inline_threshold": self.review.confidence_inline_threshold,
+                "p0_p1_confidence_floor": self.review.p0_p1_confidence_floor,
+                "confidence_collapse_floor": self.review.confidence_collapse_floor,
+                "reviewer_cmd": self.review.reviewer_cmd,
+                "falsifier_cmd": self.review.falsifier_cmd,
+            },
+            "loop": {
+                "max_auto_fix_retries": self.loop.max_auto_fix_retries,
+                "test_cmd_timeout_sec": self.loop.test_cmd_timeout_sec,
+            },
+            "team": {
+                "codeowners_path": self.team.codeowners_path,
+                "require_pr_for_rule_changes": self.team.require_pr_for_rule_changes,
+            },
+        }
+
+
+DEFAULT_PROFILE: dict[str, Any] = ProfileConfig().to_dict()
+
+_PROFILE_TOP_KEYS = frozenset({"version", "tier", "base_branch", "review", "loop", "team"})
+_PROFILE_REVIEW_KEYS = frozenset(
+    {
+        "quick_mode_max_files",
+        "read_policy_from_base",
+        "max_inline_comments",
+        "confidence_inline_threshold",
+        "p0_p1_confidence_floor",
+        "confidence_collapse_floor",
+        "reviewer_cmd",
+        "falsifier_cmd",
+    }
 )
+_PROFILE_LOOP_KEYS = frozenset({"max_auto_fix_retries", "test_cmd_timeout_sec"})
+_PROFILE_TEAM_KEYS = frozenset({"codeowners_path", "require_pr_for_rule_changes"})
 
-DEFAULT_WARN_ON_EDIT_PATHS: tuple[str, ...] = (
-    ".veriloop/rules/**",
-    ".veriloop/adr/**",
-    "package-lock.json",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "poetry.lock",
-    "uv.lock",
-    "go.sum",
-    "Cargo.lock",
-    "pom.xml",
-    "build.gradle*",
+_ARCH_TOP_KEYS = frozenset(
+    {
+        "version",
+        "project",
+        "modules",
+        "registered_top_dirs",
+        "protected_paths",
+        "test_integrity",
+        "scope_guard",
+        "contract_groups",
+        "semgrep",
+    }
 )
-
-DEFAULT_FORBID_SKIP_MARKERS: tuple[str, ...] = (
-    ".skip(",
-    "xit(",
-    "xdescribe(",
-    "@pytest.mark.skip",
-    "@Disabled",
-    "@Ignore",
-    "t.Skip(",
-    "#[ignore]",
-)
-
-DEFAULT_TEST_GLOBS: tuple[str, ...] = (
-    "tests/**",
-    "test/**",
-    "**/__tests__/**",
-    "**/*test*.py",
-    "**/*_test.go",
-    "**/*.test.ts",
-    "**/*.test.tsx",
-    "**/*.test.js",
-    "**/*.test.jsx",
-    "**/*.spec.ts",
-    "**/*.spec.tsx",
-    "**/*.spec.js",
-    "**/*.spec.jsx",
-    "**/*Test.java",
-    "**/*Test.kt",
-)
-
-DEFAULT_PROFILE: dict[str, Any] = {
-    "version": 1,
-    "tier": "lite",
-    "base_branch": "main",
-    "review": {
-        "quick_mode_max_files": 3,
-        "read_policy_from_base": True,
-        "max_inline_comments": 10,
-        "confidence_inline_threshold": 80,
-        "p0_p1_confidence_floor": 65,
-        "confidence_collapse_floor": 50,
-        "reviewer_cmd": None,
-        "falsifier_cmd": None,
-    },
-    "loop": {
-        "max_auto_fix_retries": 3,
-        "test_cmd_timeout_sec": 600,
-    },
-    "team": {
-        "codeowners_path": ".github/CODEOWNERS",
-        "require_pr_for_rule_changes": True,
-    },
+_ARCH_SECTION_KEYS: dict[str, frozenset[str]] = {
+    "project": frozenset({"name", "tier", "stacks"}),
+    "protected_paths": frozenset({"hard_deny_silent_edit", "warn_on_edit"}),
+    "test_integrity": frozenset(
+        {
+            "enabled",
+            "test_globs",
+            "block_deleted_tests_without_tag",
+            "forbid_skip_markers",
+            "max_escape_hatch_additions",
+        }
+    ),
+    "scope_guard": frozenset(
+        {
+            "max_files_changed_warn",
+            "max_lines_changed_warn",
+            "max_unrelated_modules_warn",
+            "flag_new_dependencies",
+        }
+    ),
+    "semgrep": frozenset({"enabled", "rule_dirs", "fail_on_severity"}),
 }
+_ARCH_MODULE_KEYS = frozenset(
+    {"name", "paths", "allow_imports_from", "forbid_imports_from", "adr", "description"}
+)
+_ARCH_CONTRACT_GROUP_KEYS = frozenset({"name", "watch_globs", "description"})
+
+
+def _check_unknown_keys(
+    mapping: dict[str, Any],
+    allowed: frozenset[str],
+    prefix: str,
+    warnings: list[str],
+) -> None:
+    for key in sorted(mapping):
+        if key not in allowed:
+            warnings.append(f"{prefix}: unknown key '{key}' (ignored; check spelling).")
+
+
+def _coerce_int(
+    raw: Any,
+    field_path: str,
+    default: int,
+    warnings: list[str],
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        warnings.append(f"{field_path}: expected integer, got boolean {raw!r}; using default {default}.")
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        warnings.append(f"{field_path}: expected integer, got {raw!r}; using default {default}.")
+        return default
+    if (min_value is not None and val < min_value) or (max_value is not None and val > max_value):
+        warnings.append(f"{field_path}: value {val} out of expected range; using default {default}.")
+        return default
+    return val
+
+
+def _coerce_bool(raw: Any, field_path: str, default: bool, warnings: list[str]) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    warnings.append(f"{field_path}: expected boolean, got {raw!r}; using default {default}.")
+    return default
+
+
+def _coerce_str(
+    raw: Any,
+    field_path: str,
+    default: str,
+    warnings: list[str],
+    *,
+    allow_empty: bool = False,
+) -> str:
+    if raw is None:
+        return default
+    if not isinstance(raw, str) or (not allow_empty and not raw.strip()):
+        warnings.append(f"{field_path}: expected non-empty string, got {raw!r}; using default {default!r}.")
+        return default
+    return raw.strip()
+
+
+def _coerce_optional_str(raw: Any, field_path: str, warnings: list[str]) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        warnings.append(f"{field_path}: expected string or null, got {raw!r}; ignoring value.")
+        return None
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def validate_profile_dict(raw: dict[str, Any] | None) -> tuple[ProfileConfig, list[str]]:
+    """Validate and coerce raw `profile.yaml` dict into a typed `ProfileConfig` + warnings."""
+    defaults = ProfileConfig()
+    warnings: list[str] = []
+    if not raw:
+        return defaults, warnings
+    if not isinstance(raw, dict):
+        warnings.append(f"{PROFILE_REL_PATH}: expected YAML mapping at root; using defaults.")
+        return defaults, warnings
+
+    _check_unknown_keys(raw, _PROFILE_TOP_KEYS, PROFILE_REL_PATH, warnings)
+
+    version = _coerce_int(raw.get("version"), f"{PROFILE_REL_PATH}:version", defaults.version, warnings, min_value=1)
+    tier_raw = raw.get("tier")
+    if tier_raw is None:
+        tier = defaults.tier
+    elif isinstance(tier_raw, str) and tier_raw.strip().lower() in VALID_TIERS:
+        tier = tier_raw.strip().lower()
+    else:
+        warnings.append(
+            f"{PROFILE_REL_PATH}:tier: invalid tier {tier_raw!r} (expected one of {', '.join(VALID_TIERS)}); "
+            f"using default {defaults.tier!r}."
+        )
+        tier = defaults.tier
+    base_branch = _coerce_str(
+        raw.get("base_branch"), f"{PROFILE_REL_PATH}:base_branch", defaults.base_branch, warnings
+    )
+
+    raw_review = raw.get("review")
+    if raw_review is not None and not isinstance(raw_review, dict):
+        warnings.append(f"{PROFILE_REL_PATH}:review: expected mapping, got {type(raw_review).__name__}; using defaults.")
+        raw_review = {}
+    rev_dict: dict[str, Any] = raw_review or {}
+    _check_unknown_keys(rev_dict, _PROFILE_REVIEW_KEYS, f"{PROFILE_REL_PATH}:review", warnings)
+    rev_def = defaults.review
+    review_cfg = ReviewConfig(
+        quick_mode_max_files=_coerce_int(
+            rev_dict.get("quick_mode_max_files"),
+            f"{PROFILE_REL_PATH}:review.quick_mode_max_files",
+            rev_def.quick_mode_max_files,
+            warnings,
+            min_value=0,
+        ),
+        read_policy_from_base=_coerce_bool(
+            rev_dict.get("read_policy_from_base"),
+            f"{PROFILE_REL_PATH}:review.read_policy_from_base",
+            rev_def.read_policy_from_base,
+            warnings,
+        ),
+        max_inline_comments=_coerce_int(
+            rev_dict.get("max_inline_comments"),
+            f"{PROFILE_REL_PATH}:review.max_inline_comments",
+            rev_def.max_inline_comments,
+            warnings,
+            min_value=1,
+        ),
+        confidence_inline_threshold=_coerce_int(
+            rev_dict.get("confidence_inline_threshold"),
+            f"{PROFILE_REL_PATH}:review.confidence_inline_threshold",
+            rev_def.confidence_inline_threshold,
+            warnings,
+            min_value=0,
+            max_value=100,
+        ),
+        p0_p1_confidence_floor=_coerce_int(
+            rev_dict.get("p0_p1_confidence_floor"),
+            f"{PROFILE_REL_PATH}:review.p0_p1_confidence_floor",
+            rev_def.p0_p1_confidence_floor,
+            warnings,
+            min_value=0,
+            max_value=100,
+        ),
+        confidence_collapse_floor=_coerce_int(
+            rev_dict.get("confidence_collapse_floor"),
+            f"{PROFILE_REL_PATH}:review.confidence_collapse_floor",
+            rev_def.confidence_collapse_floor,
+            warnings,
+            min_value=0,
+            max_value=100,
+        ),
+        reviewer_cmd=_coerce_optional_str(
+            rev_dict.get("reviewer_cmd"), f"{PROFILE_REL_PATH}:review.reviewer_cmd", warnings
+        ),
+        falsifier_cmd=_coerce_optional_str(
+            rev_dict.get("falsifier_cmd"), f"{PROFILE_REL_PATH}:review.falsifier_cmd", warnings
+        ),
+    )
+
+    raw_loop = raw.get("loop")
+    if raw_loop is not None and not isinstance(raw_loop, dict):
+        warnings.append(f"{PROFILE_REL_PATH}:loop: expected mapping, got {type(raw_loop).__name__}; using defaults.")
+        raw_loop = {}
+    loop_dict: dict[str, Any] = raw_loop or {}
+    _check_unknown_keys(loop_dict, _PROFILE_LOOP_KEYS, f"{PROFILE_REL_PATH}:loop", warnings)
+    loop_def = defaults.loop
+    loop_cfg = LoopConfig(
+        max_auto_fix_retries=_coerce_int(
+            loop_dict.get("max_auto_fix_retries"),
+            f"{PROFILE_REL_PATH}:loop.max_auto_fix_retries",
+            loop_def.max_auto_fix_retries,
+            warnings,
+            min_value=1,
+        ),
+        test_cmd_timeout_sec=_coerce_int(
+            loop_dict.get("test_cmd_timeout_sec"),
+            f"{PROFILE_REL_PATH}:loop.test_cmd_timeout_sec",
+            loop_def.test_cmd_timeout_sec,
+            warnings,
+            min_value=1,
+        ),
+    )
+
+    raw_team = raw.get("team")
+    if raw_team is not None and not isinstance(raw_team, dict):
+        warnings.append(f"{PROFILE_REL_PATH}:team: expected mapping, got {type(raw_team).__name__}; using defaults.")
+        raw_team = {}
+    team_dict: dict[str, Any] = raw_team or {}
+    _check_unknown_keys(team_dict, _PROFILE_TEAM_KEYS, f"{PROFILE_REL_PATH}:team", warnings)
+    team_def = defaults.team
+    team_cfg = TeamConfig(
+        codeowners_path=_coerce_str(
+            team_dict.get("codeowners_path"),
+            f"{PROFILE_REL_PATH}:team.codeowners_path",
+            team_def.codeowners_path,
+            warnings,
+        ),
+        require_pr_for_rule_changes=_coerce_bool(
+            team_dict.get("require_pr_for_rule_changes"),
+            f"{PROFILE_REL_PATH}:team.require_pr_for_rule_changes",
+            team_def.require_pr_for_rule_changes,
+            warnings,
+        ),
+    )
+
+    return (
+        ProfileConfig(
+            version=version,
+            tier=tier,
+            base_branch=base_branch,
+            review=review_cfg,
+            loop=loop_cfg,
+            team=team_cfg,
+        ),
+        warnings,
+    )
+
+
+def validate_architecture_dict(raw: dict[str, Any] | None) -> list[str]:
+    """Validate `architecture.yaml` keys and core types, returning non-blocking warnings."""
+    warnings: list[str] = []
+    if not raw:
+        return warnings
+    if not isinstance(raw, dict):
+        return [f"{ARCH_REL_PATH}: expected YAML mapping at root."]
+
+    _check_unknown_keys(raw, _ARCH_TOP_KEYS, ARCH_REL_PATH, warnings)
+
+    for sec_name, allowed_keys in _ARCH_SECTION_KEYS.items():
+        sec_val = raw.get(sec_name)
+        if sec_val is None:
+            continue
+        if not isinstance(sec_val, dict):
+            warnings.append(f"{ARCH_REL_PATH}:{sec_name}: expected mapping, got {type(sec_val).__name__}.")
+            continue
+        _check_unknown_keys(sec_val, allowed_keys, f"{ARCH_REL_PATH}:{sec_name}", warnings)
+
+    # Validate integer thresholds inside scope_guard and test_integrity
+    scope_guard = raw.get("scope_guard")
+    if isinstance(scope_guard, dict):
+        for int_key in ("max_files_changed_warn", "max_lines_changed_warn", "max_unrelated_modules_warn"):
+            if int_key in scope_guard:
+                _coerce_int(
+                    scope_guard.get(int_key),
+                    f"{ARCH_REL_PATH}:scope_guard.{int_key}",
+                    1,
+                    warnings,
+                    min_value=1,
+                )
+    test_int = raw.get("test_integrity")
+    if isinstance(test_int, dict) and "max_escape_hatch_additions" in test_int:
+        _coerce_int(
+            test_int.get("max_escape_hatch_additions"),
+            f"{ARCH_REL_PATH}:test_integrity.max_escape_hatch_additions",
+            2,
+            warnings,
+            min_value=0,
+        )
+
+    modules = raw.get("modules")
+    if modules is not None:
+        if not isinstance(modules, list):
+            warnings.append(f"{ARCH_REL_PATH}:modules: expected list, got {type(modules).__name__}.")
+        else:
+            for idx, mod in enumerate(modules):
+                if not isinstance(mod, dict):
+                    warnings.append(f"{ARCH_REL_PATH}:modules[{idx}]: expected mapping.")
+                    continue
+                _check_unknown_keys(mod, _ARCH_MODULE_KEYS, f"{ARCH_REL_PATH}:modules[{idx}]", warnings)
+
+    contract_groups = raw.get("contract_groups")
+    if contract_groups is not None:
+        if not isinstance(contract_groups, list):
+            warnings.append(
+                f"{ARCH_REL_PATH}:contract_groups: expected list, got {type(contract_groups).__name__}."
+            )
+        else:
+            for idx, grp in enumerate(contract_groups):
+                if not isinstance(grp, dict):
+                    warnings.append(f"{ARCH_REL_PATH}:contract_groups[{idx}]: expected mapping.")
+                    continue
+                _check_unknown_keys(
+                    grp, _ARCH_CONTRACT_GROUP_KEYS, f"{ARCH_REL_PATH}:contract_groups[{idx}]", warnings
+                )
+
+    reg_dirs = raw.get("registered_top_dirs")
+    if reg_dirs is not None and not isinstance(reg_dirs, list):
+        warnings.append(
+            f"{ARCH_REL_PATH}:registered_top_dirs: expected list, got {type(reg_dirs).__name__}."
+        )
+
+    return warnings
 
 
 @lru_cache(maxsize=512)
@@ -317,10 +660,12 @@ class PolicyBundle:
     profile_source: str = "missing"
     policy_modified_in_diff: list[str] = field(default_factory=list)
     codeowners_rules: list[tuple[str, list[str]]] = field(default_factory=list)
+    profile_cfg: ProfileConfig = field(default_factory=ProfileConfig)
+    config_warnings: list[str] = field(default_factory=list)
 
     @property
     def tier(self) -> str:
-        return str(self.profile.get("tier", "lite")).lower()
+        return self.profile_cfg.tier
 
     @property
     def hard_deny_paths(self) -> list[str]:
@@ -397,14 +742,17 @@ def load_policy(
     else:
         raw_profile = {}
         profile_src = "missing"
-    profile = _deep_merge(DEFAULT_PROFILE, raw_profile)
+    profile_cfg, profile_warnings = validate_profile_dict(raw_profile)
+    profile = _deep_merge(_deep_merge(DEFAULT_PROFILE, raw_profile), profile_cfg.to_dict())
 
-    read_from_base = bool(profile.get("review", {}).get("read_policy_from_base", True))
+    read_from_base = profile_cfg.review.read_policy_from_base
     base_sha = get_ref_sha(repo_root, base_ref) if (has_base_ref and base_ref) else None
 
     arch_text, arch_src = _read_policy_text(repo_root, ARCH_REL_PATH, base_ref, read_from_base)
     idx_text, idx_src = _read_policy_text(repo_root, RULES_INDEX_REL_PATH, base_ref, read_from_base)
     dism_text, dism_src = _read_policy_text(repo_root, DISMISSED_REL_PATH, base_ref, read_from_base)
+    arch_data = _safe_load_yaml(arch_text)
+    arch_warnings = validate_architecture_dict(arch_data)
 
     sources = {s for s in (profile_src, arch_src, idx_src, dism_src) if s != "missing"}
     if "base" in sources and base_ref:
@@ -422,14 +770,14 @@ def load_policy(
     modified_policy = sorted(p for p in (changed_paths or set()) if to_posix(p) in policy_files)
 
     # Load CODEOWNERS (for team tier routing slot)
-    codeowners_path = str(profile.get("team", {}).get("codeowners_path", ".github/CODEOWNERS"))
+    codeowners_path = profile_cfg.team.codeowners_path
     co_text, _ = _read_policy_text(repo_root, codeowners_path, base_ref, read_from_base)
     codeowners_rules = parse_codeowners(co_text)
 
     return PolicyBundle(
         repo_root=repo_root,
         profile=profile,
-        architecture=_safe_load_yaml(arch_text),
+        architecture=arch_data,
         rules_index=_safe_load_yaml(idx_text),
         dismissed_entries=parse_dismissed_md(dism_text),
         policy_source=policy_source,
@@ -438,4 +786,6 @@ def load_policy(
         profile_source=profile_src,
         policy_modified_in_diff=modified_policy,
         codeowners_rules=codeowners_rules,
+        profile_cfg=profile_cfg,
+        config_warnings=profile_warnings + arch_warnings,
     )

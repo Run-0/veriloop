@@ -1,0 +1,79 @@
+{
+  "skip_cases": [
+    {
+      "name": "python_pytest_skip_decorator",
+      "file": "tests/test_sample.py",
+      "base": "def test_a():\n    assert 1 == 1\n",
+      "head": "import pytest\n\n@pytest.mark.skip(reason='flaky')\ndef test_a():\n    assert 1 == 1\n",
+      "expect_skip_error": true
+    },
+    {
+      "name": "python_skip_in_pure_comment_ignored",
+      "file": "tests/test_sample.py",
+      "base": "def test_a():\n    assert 1 == 1\n",
+      "head": "# Never add @pytest.mark.skip here\ndef test_a():\n    assert 1 == 1\n",
+      "expect_skip_error": false
+    },
+    {
+      "name": "python_skip_in_trailing_comment_and_string_ignored",
+      "file": "tests/test_sample.py",
+      "base": "def test_a():\n    assert 1 == 1\n",
+      "head": "def test_a():\n    msg = 'avoid .skip( and xit('\n    assert '.skip(' not in 'ok'  # do not use @pytest.mark.skip\n    assert msg != ''\n",
+      "expect_skip_error": false
+    },
+    {
+      "name": "js_test_skip_in_code",
+      "file": "tests/sample.test.ts",
+      "base": "test('ok', () => { expect(1).toBe(1); });\n",
+      "head": "test.skip('ok', () => { expect(1).toBe(1); });\n",
+      "expect_skip_error": true
+    },
+    {
+      "name": "js_skip_in_block_and_line_comments_ignored",
+      "file": "tests/sample.test.ts",
+      "base": "test('ok', () => { expect(1).toBe(1); });\n",
+      "head": "test('ok', () => {\n  /* xit('disabled') */\n  expect(1).toBe(1); // never use .skip(\n});\n",
+      "expect_skip_error": false
+    },
+    {
+      "name": "rust_ignore_attribute_in_code",
+      "file": "tests/sample_test.rs",
+      "base": "#[test]\nfn works() { assert_eq!(1, 1); }\n",
+      "head": "#[test]\n#[ignore]\nfn works() { assert_eq!(1, 1); }\n",
+      "expect_skip_error": true
+    },
+    {
+      "name": "rust_ignore_in_string_or_comment_ignored",
+      "file": "tests/sample_test.rs",
+      "base": "#[test]\nfn works() { assert_eq!(1, 1); }\n",
+      "head": "#[test]\nfn works() {\n    // #[ignore]\n    let doc = \"#[ignore]\";\n    assert_eq!(doc.len(), 9);\n}\n",
+      "expect_skip_error": false
+    }
+  ],
+  "assertion_cases": [
+    {
+      "name": "weakening_strong_to_tautology",
+      "file": "tests/test_calc.py",
+      "base": "def test_calc():\n    res = 42\n    assert res == 42\n",
+      "head": "def test_calc():\n    res = 42\n    assert True\n",
+      "expect_rules": ["integrity:assertion-weakening"],
+      "forbid_rules": []
+    },
+    {
+      "name": "string_and_comment_containing_assert_true_not_weakening",
+      "file": "tests/test_calc.py",
+      "base": "def test_calc():\n    res = 42\n    assert res == 42\n",
+      "head": "def test_calc():\n    res = 42\n    note = 'assert True'\n    assert res == 42  # avoid assert True\n    assert note != ''\n",
+      "expect_rules": [],
+      "forbid_rules": ["integrity:assertion-weakening"]
+    },
+    {
+      "name": "parametrized_refactor_classified_distinctly",
+      "file": "tests/test_cases.py",
+      "base": "def test_1():\n    assert 1 == 1\n    assert 2 == 2\n    assert 3 == 3\n",
+      "head": "import pytest\n\n@pytest.mark.parametrize('x', [1, 2, 3])\ndef test_1(x):\n    assert x == x\n",
+      "expect_rules": ["integrity:parametrized-test-refactor"],
+      "forbid_rules": ["integrity:assertion-count-drop"]
+    }
+  ]
+}

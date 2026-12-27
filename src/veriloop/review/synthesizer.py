@@ -9,15 +9,12 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from veriloop import __version__
-from veriloop.config import REPORTS_DIR_REL, PolicyBundle, load_policy
-from veriloop.git_utils import (
-    collect_changes,
-    find_repo_root,
-    get_head_sha,
-    resolve_base_ref,
-    to_posix,
-)
+from veriloop.config import PolicyBundle
+from veriloop.constants import REPORTS_DIR_REL
+from veriloop.context import RunContext
+from veriloop.git_utils import get_head_sha, to_posix
 from veriloop.review.incremental import reconcile_open_findings
+from veriloop.sarif import SarifItem, build_sarif_document
 
 _SEVERITY_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 
@@ -129,13 +126,9 @@ def prefilter_candidates(
     out_path: Path | None = None,
 ) -> tuple[dict[str, Any], Path | None]:
     """Stage 2 deterministic prefilter: location check, ground-truth slice, dedupe, SEC-1 dismissed filter."""
-    root = find_repo_root(repo_root)
-    prelim = load_policy(root, base_ref=None)
-    resolved_base = resolve_base_ref(
-        root, explicit_base=base, configured_base=str(prelim.profile.get("base_branch", "main"))
-    )
-    changes = collect_changes(root, resolved_base)
-    policy = load_policy(root, base_ref=resolved_base, changed_paths={c.path for c in changes})
+    ctx = RunContext.resolve(repo_root, explicit_base=base)
+    root = ctx.repo_root
+    policy = ctx.policy
 
     raw_items = _load_all_inputs(input_paths)
     valid_items: list[dict[str, Any]] = []
@@ -246,61 +239,33 @@ def prefilter_candidates(
 
 
 def _build_review_sarif(findings: list[dict[str, Any]]) -> dict[str, Any]:
-    rules: dict[str, dict[str, Any]] = {}
-    results: list[dict[str, Any]] = []
+    items: list[SarifItem] = []
     for item in findings:
         rule_id = str(item.get("related_rule_id") or f"aicr/{item.get('category', 'general')}")
-        if rule_id not in rules:
-            rules[rule_id] = {"id": rule_id, "shortDescription": {"text": rule_id}}
         sev = _normalize_severity(item.get("severity"))
         level = "error" if sev in ("P0", "P1") else "warning"
-        raw_uri = to_posix(str(item.get("file", "")))
-        artifact_uri = raw_uri if raw_uri and raw_uri != "." else ".veriloop/profile.yaml"
-        results.append(
-            {
-                "ruleId": rule_id,
-                "level": level,
-                "message": {
-                    "text": (
-                        f"[{sev} | {item.get('confidence', 0)}%] {item.get('title', '')}\n"
-                        f"Trigger: {item.get('trigger_path', '')}\n"
-                        f"Suggested fix: {item.get('suggested_fix', '')}"
-                    )
-                },
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": artifact_uri},
-                            "region": {
-                                "startLine": max(1, int(item.get("start_line", 1))),
-                                "endLine": max(1, int(item.get("end_line", item.get("start_line", 1)))),
-                            },
-                        }
-                    }
-                ],
-                "properties": {
+        start_ln = max(1, int(item.get("start_line", 1)))
+        end_ln = max(start_ln, int(item.get("end_line", start_ln)))
+        items.append(
+            SarifItem(
+                rule_id=rule_id,
+                level=level,
+                message=(
+                    f"[{sev} | {item.get('confidence', 0)}%] {item.get('title', '')}\n"
+                    f"Trigger: {item.get('trigger_path', '')}\n"
+                    f"Suggested fix: {item.get('suggested_fix', '')}"
+                ),
+                file=str(item.get("file", "")),
+                start_line=start_ln,
+                end_line=end_ln,
+                properties={
                     "severity": sev,
                     "confidence": int(item.get("confidence", 0)),
                     "category": item.get("category", ""),
                 },
-            }
+            )
         )
-    return {
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": "veriloop-aicr",
-                        "version": __version__,
-                        "rules": list(rules.values()),
-                    }
-                },
-                "results": results,
-            }
-        ],
-    }
+    return build_sarif_document(items, tool_name="veriloop-aicr", information_uri=None)
 
 
 def _render_markdown(report: dict[str, Any], repo_root: Path) -> str:
@@ -393,20 +358,18 @@ def render_report(
     update_state: bool = True,
 ) -> dict[str, Any]:
     """Stage 4 deterministic synthesizer: threshold triage, Top-10 budget, Markdown/SARIF, state update."""
-    root = find_repo_root(repo_root)
-    prelim = load_policy(root, base_ref=None)
-    resolved_base = resolve_base_ref(
-        root, explicit_base=base, configured_base=str(prelim.profile.get("base_branch", "main"))
-    )
-    changes = collect_changes(root, resolved_base)
-    policy = load_policy(root, base_ref=resolved_base, changed_paths={c.path for c in changes})
+    ctx = RunContext.resolve(repo_root, explicit_base=base)
+    root = ctx.repo_root
+    resolved_base = ctx.base_ref
+    changes = ctx.changes
+    policy = ctx.policy
 
-    review_cfg = policy.profile.get("review", {}) or {}
-    inline_thresh = int(review_cfg.get("confidence_inline_threshold", 80))
-    p0_p1_floor = int(review_cfg.get("p0_p1_confidence_floor", 65))
-    collapse_floor = int(review_cfg.get("confidence_collapse_floor", 50))
-    max_inline = int(review_cfg.get("max_inline_comments", 10))
-    max_retries = int(policy.profile.get("loop", {}).get("max_auto_fix_retries", 3))
+    review_cfg = policy.profile_cfg.review
+    inline_thresh = review_cfg.confidence_inline_threshold
+    p0_p1_floor = review_cfg.p0_p1_confidence_floor
+    collapse_floor = review_cfg.confidence_collapse_floor
+    max_inline = review_cfg.max_inline_comments
+    max_retries = policy.profile_cfg.loop.max_auto_fix_retries
 
     raw_items = _load_all_inputs(input_paths)
     inline_candidates: list[dict[str, Any]] = []

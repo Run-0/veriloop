@@ -38,6 +38,28 @@ jobs:
           assert len(data) <= 4096 and lines <= 80, f"Budget exceeded: {lines} lines / {len(data)} bytes"
           print(f"rules/AGENTS.md OK ({lines} lines, {len(data)} bytes)")
 
+      - name: Verify version consistency across manifests & docs
+        shell: python
+        run: |
+          import json, re
+          from pathlib import Path
+
+          init_ver = re.search(r'^__version__\s*=\s*"([^"]+)"', Path("src/veriloop/__init__.py").read_text(encoding="utf-8"), re.M).group(1)
+          pyproj_ver = re.search(r'^version\s*=\s*"([^"]+)"', Path("pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
+          plugin_ver = json.loads(Path("plugin.json").read_text(encoding="utf-8"))["version"]
+          claude_ver = json.loads(Path(".claude-plugin/plugin.json").read_text(encoding="utf-8"))["version"]
+          changelog_ver = re.search(r'^## \[([^\]]+)\]', Path("CHANGELOG.md").read_text(encoding="utf-8"), re.M).group(1)
+          assert len({init_ver, pyproj_ver, plugin_ver, claude_ver, changelog_ver}) == 1, (
+              f"Version mismatch: init={init_ver}, pyproject={pyproj_ver}, plugin={plugin_ver}, claude={claude_ver}, changelog={changelog_ver}"
+          )
+          major_tag = f"v{init_ver.split('.')[0]}"
+          exact_tag = f"v{init_ver}"
+          for doc in ("src/veriloop/templates/github-workflow.yml.tpl", "README.md", "README.zh-CN.md"):
+              text = Path(doc).read_text(encoding="utf-8")
+              assert f"Run-0/veriloop@{major_tag}" in text, f"Missing @{major_tag} in {doc}"
+              assert f"@{exact_tag}" in text, f"Missing @{exact_tag} pin reference in {doc}"
+          print(f"Version consistency OK: {init_ver} (floating @{major_tag}, pinned @{exact_tag})")
+
       - name: Dogfooding self-check with veriloop
         run: veriloop check --full --base HEAD
 

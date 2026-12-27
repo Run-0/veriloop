@@ -6,7 +6,14 @@ project:
 
 modules:
   - name: "core"
-    paths: ["src/veriloop/config.py", "src/veriloop/git_utils.py", "src/veriloop/__init__.py", "src/veriloop/hooks_cmd.py"]
+    paths:
+      - "src/veriloop/__init__.py"
+      - "src/veriloop/constants.py"
+      - "src/veriloop/config.py"
+      - "src/veriloop/context.py"
+      - "src/veriloop/git_utils.py"
+      - "src/veriloop/sarif.py"
+      - "src/veriloop/hooks_cmd.py"
     allow_imports_from: ["core"]
   - name: "adapters"
     paths: ["src/veriloop/adapters/**"]

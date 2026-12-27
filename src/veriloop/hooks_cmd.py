@@ -11,16 +11,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-_PROTECTED_SUFFIXES_OR_PREFIXES: tuple[str, ...] = (
-    ".github/workflows/",
-    ".veriloop/semgrep/",
-    ".veriloop/profile.yaml",
-    ".veriloop/arch/architecture.yaml",
-    ".veriloop/dismissed.md",
-    ".veriloop/rules/_index.yaml",
+from veriloop.constants import (
+    CONFIG_DIR,
+    DEFAULT_HARD_DENY_PATHS,
+    PROFILE_REL_PATH,
+    REPORTS_DIR_REL,
 )
-
-_TIER_RE = re.compile(r'^\s*tier\s*:\s*["\']?([a-zA-Z0-9_-]+)["\']?', re.MULTILINE)
 
 
 def _norm_posix(path: str) -> str:
@@ -28,6 +24,24 @@ def _norm_posix(path: str) -> str:
     while norm.startswith("./"):
         norm = norm[2:]
     return norm
+
+
+def _derive_protected_matchers(patterns: tuple[str, ...]) -> tuple[str, ...]:
+    matchers: list[str] = []
+    for raw in patterns:
+        pat = _norm_posix(raw)
+        if pat.endswith("/**"):
+            matchers.append(pat[:-2])  # keep trailing "/" for directory prefix match
+        else:
+            matchers.append(pat)
+    return tuple(matchers)
+
+
+_PROTECTED_SUFFIXES_OR_PREFIXES: tuple[str, ...] = _derive_protected_matchers(
+    DEFAULT_HARD_DENY_PATHS
+)
+
+_TIER_RE = re.compile(r'^\s*tier\s*:\s*["\']?([a-zA-Z0-9_-]+)["\']?', re.MULTILINE)
 
 
 def _is_protected_path(raw_path: str, workspace_root: Path | None = None) -> bool:
@@ -80,7 +94,7 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     ws = _resolve_workspace(payload)
     if ws is None:
         return {}
-    profile_file = ws / ".veriloop" / "profile.yaml"
+    profile_file = ws / PROFILE_REL_PATH
     if not profile_file.is_file():
         return {}
 
@@ -92,11 +106,11 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     except OSError:
         pass
 
-    pitfalls_dir = ws / ".veriloop" / "pitfalls"
+    pitfalls_dir = ws / CONFIG_DIR / "pitfalls"
     pitfall_count = len(list(pitfalls_dir.glob("PIT-*.md"))) if pitfalls_dir.is_dir() else 0
 
     open_findings = 0
-    state_file = ws / ".veriloop" / "reports" / "review-state.json"
+    state_file = ws / REPORTS_DIR_REL / "review-state.json"
     if state_file.is_file():
         try:
             state = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
