@@ -1,5 +1,7 @@
 # Veriloop Gate Regression Fixtures
 
+[English](./README.md) | [简体中文](./README.zh-CN.md) | [← Back to Contributing](../../CONTRIBUTING.md)
+
 This directory holds minimal positive and negative regression samples for deterministic guardrail rules (`Gate 2` test integrity and `Gate 3` dependency manifest parsing).
 
 ## Contributor Rule

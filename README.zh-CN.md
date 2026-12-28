@@ -5,101 +5,39 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 
-> **Verify + Loop**：面向 **AI Agent 驱动开发** 的开源工具无关工程质量闭环套件——将「自进化项目规则库 → 5 维确定性架构门禁 → 隔离多 Agent 交叉评审（`aicr`）→ 风险分级终审与经验回流」串成持续复利的工程飞轮。
-
 [English](./README.md) | [简体中文](./README.zh-CN.md)
+
+**给 AI 写代码加上硬核“安全护栏”。** `veriloop` 在你提交代码或提 PR 时，用确定性规则自动拦截 AI 常见的偷懒与越界行为——比如悄悄跳过测试、跨层破坏架构、私自加依赖、甚至顺手改掉 CI 和规则文件。
+
+- **默认零 API Key**：核心检查全部在本地或 CI 里纯代码执行，秒级出结果、不花 Token。
+- **不绑定工具**：同时支持 GitHub Actions、本地命令行，以及 Antigravity、Claude Code、Cursor、Windsurf、Codex CLI、Copilot、Gemini CLI。
+- **极简起步**：默认 `lite` 模式只生成 3 个轻量文件，不用手写一行配置就能跑。
+
+## 它能帮你拦住什么？
+
+| AI 写代码时常见翻车现场 | `veriloop` 如何拦住它 |
+| :--- | :--- |
+| 测试跑不通，AI 顺手加个 `.skip` 或把测试删掉来“让 CI 变绿” | 直接报错拦截新增跳过标记和删测试文件，除非人工明确带上 `[test-update]` 标签 |
+| 领域层代码直接 `import` 数据库或基础设施模块，越写越乱 | 自动校验模块依赖边界与循环依赖（支持 Python、TS/JS、Go、Java/Kotlin） |
+| AI 悄悄修改 `.github/workflows/` 或在配置里给自己加豁免 | 禁止静默修改 CI 与策略文件，并且强制从基线分支读取规则，防“自己豁免自己” |
+| 没打招呼就装了新依赖包，或一个需求改爆 30 个无关文件 | 自动标出 7 类包管理文件的新增依赖与超大改动范围 |
+| 只改了后端接口 / SQL 字段，忘了同步改前端类型定义 | 发现跨层契约单端变动立即提醒（还可选配 Semgrep 规则与隔离 AI 评审） |
 
 ```mermaid
 flowchart LR
-    R["1. 自进化规则库<br/>(AGENTS.md + .veriloop/)"] --> DEV["AI 编码"]
-    DEV --> G["2. 5 维确定性门禁<br/>(veriloop check --fast)"]
-    G -->|"ERROR + 修复指引"| DEV
-    G -->|"通过 / Warning"| B["3. 隔离多 Agent 评审<br/>(bundle -> Map -> prefilter -> aicr-judge)"]
-    B --> S["4. 风险分级终审<br/>(低风险直通 / Fix / Dismiss / Evolve / Promote)"]
-    S -->|"4 -> 1 踩坑与 ADR"| R
-    S -->|"4 -> 3 Semgrep 与架构硬规则"| G
+    A["1. 项目规则<br/>(AGENTS.md + .veriloop/)"] --> B["2. AI 编写代码"]
+    B --> C["3. 快速门禁检查<br/>(veriloop check / PR CI)"]
+    C -->|"报错并给出修复指引"| B
+    C -->|"通过"| D["4. 可选 AI 评审<br/>与规则沉淀"]
 ```
 
-## 30 秒快速上手
+---
 
-```bash
-pipx install git+https://github.com/Run-0/veriloop.git   # 或：pip install git+https://github.com/Run-0/veriloop.git
-# （后续正式发布 PyPI 后可直接：pipx install veriloop）
-veriloop init                   # 默认 lite 档（仅 3 个文件，零手写配置）
-veriloop check --fast           # 运行确定性快检门禁（<10s）
-```
+## 快速上手——按你的使用场景三选一
 
-随时无损原地升级到完整闭环（绝不覆盖已有规则）：
+### 方式一：给 GitHub PR 自动把关（不用安装、零密钥）
 
-```bash
-veriloop init --tier standard --with-claude --with-hook
-```
-
-## 支持的宿主与 CI 工具矩阵
-
-| 宿主 / 环境 | 接入方式 |
-| :--- | :--- |
-| **Antigravity** | 根目录 `plugin.json` + 跨平台 `hooks.json`（`veriloop hook`）+ `rules/AGENTS.md` + `skills/` + `agents/` |
-| **Claude Code** | `.claude-plugin/plugin.json` + `CLAUDE.md` 指针（`veriloop init --with-claude`），复用同一套 `skills/` 与 `agents/` |
-| **Codex CLI / Cursor / Windsurf / Copilot / Gemini CLI** | 统一读取 `AGENTS.md` + 开放 `SKILL.md` 规范技能 + 独立 `veriloop` CLI |
-| **GitHub Actions（零密钥默认模式）** | `uses: Run-0/veriloop@v0`（或锁定 `@v0.1.1`；隔离 venv 零污染，默认零密钥确定性门禁，按需开启 SARIF 上传与 AI 评审） |
-
-## 三档渐进复杂度
-
-| 档位 | 文件体量 | 开启能力 |
-| :--- | :--- | :--- |
-| **`lite`** *(默认)* | `AGENTS.md`、`.veriloop/profile.yaml`、`.veriloop/dismissed.md` | Gate 2（保护路径 + 智能防偷懒测试）、Gate 3（爆炸半径 + 7 类包管理新增依赖 + 纯格式噪音）、单步隔离快审；未配置门禁优雅 `skipped` |
-| **`standard`** | 原地补充 `arch/`、`rules/`、`adr/`、`pitfalls/`、`semgrep/` | 完整 5 维门禁（Python AST / TS-JS / Go / Java-Kotlin / Semgrep）、跨层契约单端变动探测、Map-Reduce `/aicr` + `aicr-spec-auditor` + 独立只读裁判 `aicr-judge`、`/solo-signoff`、`/evolve`、`/doc-garden` |
-| **`team`** | 补充 `.github/CODEOWNERS` 路由与规则目录治理 | 门禁与 PR 报告自动附带 `CODEOWNERS` `@Owner` 归属与规则目录变更告警 |
-
-## 六项架构安全加固
-
-1. **`SEC-1` 基线分支策略读取**：`.veriloop/profile.yaml`、`dismissed.md`、`_index.yaml`、`architecture.yaml`、`semgrep/**` 与 `.github/workflows/**` 纳入 `hard_deny_silent_edit` 且**无 CLI 绕过参数**；Diff/PR 模式下策略文件、`pitfalls/`、`adr/` 与 Semgrep 规则强制从 `<base>` 分支读取，彻底封死自加豁免与工作区配置投毒。
-2. **`ISO-2` 隔离打包与独立反向证伪**：`veriloop bundle` 自动附带跨层对端源码上下文；`veriloop synthesize --stage prefilter` 先确定性校验真实文件/行号、去重、按 Base 豁免过滤，再交由不继承编码历史的独立只读裁判 `aicr-judge`（或异构 `--reviewer-cmd`）反向证伪。
-3. **`SPEC-3` 需求一致性核对**：支持 `--spec <file>` 与 PR 描述，由 `aicr-spec-auditor` 专查需求遗漏、边界错误与假实现。
-4. **`RUN-4` 智能防偷懒测试 + 运行时信号**：硬阻断新增 `.skip` / 删测试文件（`ERROR`），区分参数化测试重构与断言弱化（`WARNING`），并支持 `--test-cmd` 记录测试结果。
-5. **`ADP-5` 高可靠语言适配器**：内置 Python 原生 `ast`、TS/JS（`dependency-cruiser` 桥接 + `tsconfig.json` 静态降级）、Go `go list -json ./...`、Java/Kotlin 静态扫描（配 ArchUnit JVM 构建测试模板）。
-6. **`LOOP-6` 自动修复熔断与增量复审**：`max_auto_fix_retries: 3` 防止修复死循环，通过 `.veriloop/reports/review-state.json` 支持 `--incremental` 增量复审并自动核销已修复旧评论（PR 发布内置 Diff Hunk 校验，彻底防 HTTP 422）。
-
-## 1 分钟全栈演练 Demo
-
-一键拉起包含 6 类真实植入雷（跨层长度截断、反向架构 import、`@pytest.mark.skip`、`SEC-1` 篡改 `dismissed.md`、需求遗漏、误报诱饵）的独立 Git 演练仓：
-
-```bash
-python examples/fullstack-demo/setup_demo.py --target /tmp/veriloop-demo
-cd /tmp/veriloop-demo
-veriloop check --fast --base main
-veriloop bundle --base main --spec spec.md
-```
-
-实测终端输出示例：
-
-```text
-veriloop check (fast) | tier=standard | policy=base:main (3d104f25) | changed=4 file(s)
-WARNING [SEC-1]: Policy file modified in current diff (.veriloop/dismissed.md); review executed against base policy.
-------------------------------------------------------------------------
-[FAIL   ] gate-1-architecture: Checked module boundaries & cycles (python_ast(ast), js_ts(fallback)): 1 error(s), 0 warning(s).
-  - [ERROR] arch:no-domain-to-infrastructure @ backend/domain/badge.py:8
-      Module 'domain' must not import from 'infrastructure' (from backend.infrastructure.db import get_session -> backend/infrastructure/db.py).
-[FAIL   ] gate-2-integrity: Checked protected paths & test integrity: 2 error(s), 0 warning(s).
-  - [ERROR] integrity:protected-path-edit @ .veriloop/dismissed.md:1
-  - [ERROR] integrity:forbidden-skip-marker @ tests/test_badge.py:16
-[WARN   ] gate-3-scope: 4 file(s), +23/-6 lines, 4 module(s), 0 new dep(s).
-  - [WARNING] scope:cross-module-spread @ .:1
-[WARN   ] gate-4-contract: Monitored 1 contract group(s): 1 triggered.
-  - [WARNING] contract:cross-layer-drift @ backend/application/badge_service.py:1
-[SKIPPED] gate-5-semgrep: Skipped (no custom Semgrep rules found under .veriloop/semgrep/).
-------------------------------------------------------------------------
-Result: 3 error(s), 2 warning(s) | exit_code=1
-```
-
-## GitHub Action 接入指南
-
-`veriloop` 在独立虚拟环境（`update-environment: false` + `${RUNNER_TEMP}/veriloop-venv`）中运行，**绝不污染**调用方 job 的全局 `PATH`、Python 版本或已有依赖。
-
-### 最小零密钥接入（推荐起步）
-
-无需任何 API Key 或额外权限，每次 PR 自动执行 5 维确定性门禁：
+在仓库里新建 `.github/workflows/veriloop.yml`：
 
 ```yaml
 name: Veriloop Guardrails
@@ -117,93 +55,92 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0 # 必须设为 0，确保 merge-base 精确比对与 SEC-1 读取基线策略
+          fetch-depth: 0 # 必须设为 0，用于与 PR 目标分支做精确比对
 
-      - uses: Run-0/veriloop@v0 # 或固定精确版本：Run-0/veriloop@v0.1.1
+      - uses: Run-0/veriloop@v0 # 或锁定精确版本：Run-0/veriloop@v0.1.1
         with:
           mode: full
 ```
 
-### 开启 SARIF Code Scanning 与可选异构 AI PR 评论
+`veriloop` 在独立虚拟环境中运行，绝不会污染你现有 CI 任务里的 Python 环境或 `PATH`。
+-> 想开启 SARIF 安全扫描、顺便跑测试套件或发 AI PR 评论？看 [GitHub Actions 使用指南](./docs/zh-CN/github-actions.md)。
 
-按需补充 `security-events: write`（上传 SARIF）与 `pull-requests: write`（发布 PR 行内评论）：
+---
 
-```yaml
-permissions:
-  contents: read
-  security-events: write # 仅在 upload-sarif: "true" 时需要
-  pull-requests: write   # 仅在 post-pr-comments: "true" 时需要
-
-jobs:
-  guardrails:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - id: veriloop
-        uses: Run-0/veriloop@v0
-        with:
-          mode: full
-          test-cmd: "pytest -q"
-          sarif: ".veriloop/reports/guardrail.sarif"
-          upload-sarif: "true"
-          reviewer-cmd: "codex exec --sandbox read-only -"
-          spec: "docs/spec.md"
-          post-pr-comments: "true"
-          pr-comment-mode: "comment"
-          continue-on-guardrail-fail: "false"
-```
-
-### Action 输入参数（`inputs`）
-
-| 参数名 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `mode` | `"full"` | 检查模式：`'fast'`（增量快检）或 `'full'`（全仓扫描）。 |
-| `base` | `""` | 基线 Git ref（默认自动使用 `origin/<pr base_ref>` 或 `profile.yaml` 中的 `base_branch`）。 |
-| `test-cmd` | `""` | 可选测试套件命令，执行结果记入 `guardrail-latest.json`（默认超时 `600s`，可通过 `VERILOOP_TEST_TIMEOUT` 覆盖）。 |
-| `sarif` | `".veriloop/reports/guardrail.sarif"` | SARIF 2.1.0 输出路径（传 `""` 可关闭）。 |
-| `python-version` | `"3.12"` | `veriloop` 隔离虚拟环境使用的 Python 版本（`update-environment: false`，不改动调用方 Python）。 |
-| `reviewer-cmd` | `""` | 可选异构只读 CLI 评审命令（按需开启 AI 评审；留空则全程零密钥）。 |
-| `falsifier-cmd` | `""` | 可选独立反向证伪裁判 CLI 命令（默认复用 `reviewer-cmd`）。 |
-| `spec` | `""` | 可选需求规格文档路径，用于 `SPEC-3` 需求一致性审计。 |
-| `post-pr-comments` | `"false"` | 启用 `reviewer-cmd` 时是否幂等发布 PR 行内评论（`'true'` 或 `'false'`）。 |
-| `pr-comment-mode` | `"comment"` | GitHub Review 事件类型：`'comment'` 或 `'request-changes'`。 |
-| `github-token` | `${{ github.token }}` | `post-pr-comments: "true"` 时使用的 GitHub Token。 |
-| `upload-sarif` | `"false"` | 是否通过 `github/codeql-action/upload-sarif@v4` 上传 SARIF 至 Code Scanning（需 `security-events: write`）。 |
-| `continue-on-guardrail-fail` | `"false"` | 确定性门禁失败时是否继续执行可选 AI 评审（`'true'` 或 `'false'`）；默认失败即跳过以快速反馈并节省 Token。 |
-
-### Action 输出值（`outputs`）
-
-| 输出名 | 说明 |
-| :--- | :--- |
-| `exit-code` | `veriloop check` 退出码（通过为 `'0'`，失败为非零）。 |
-| `sarif-path` | 生成的 SARIF 2.1.0 文件路径（未生成或禁用时为空）。 |
-| `report-path` | 生成的门禁 JSON 报告路径（`.veriloop/reports/guardrail-latest.json`）。 |
-
-> **Fork PR 与企业版安全提示**：默认零密钥确定性模式（仅需 `contents: read`）可直接安全用于 `pull_request`（含外部 Fork PR）。启用 `reviewer-cmd`、`post-pr-comments: "true"` 或 `upload-sarif: "true"` 时，**切勿**在不可信 Fork PR 中通过 `pull_request_target` 暴露写权限或生产 LLM 密钥。GitHub Enterprise Server（GHES）通过环境变量 `GITHUB_SERVER_URL` 与 `GITHUB_API_URL` 自动兼容。
-
-## 可选异构跨模型只读评审
-
-用“模型 A 写代码 + 模型 B 审代码”彻底消除单模型偏见：
+### 方式二：在本地命令行跑检查（2 分钟上手）
 
 ```bash
-veriloop bundle --base main --spec spec.md --out .veriloop/reports/review-bundle.json
-veriloop review \
-  --bundle .veriloop/reports/review-bundle.json \
-  --reviewer-cmd "codex exec --sandbox read-only -" \
-  --md .veriloop/reports/aicr-latest.md \
-  --sarif .veriloop/reports/aicr-latest.sarif
+# 1. 安装命令行工具（需要 Python 3.10+）
+pipx install git+https://github.com/Run-0/veriloop.git
+# （或使用 pip：pip install git+https://github.com/Run-0/veriloop.git）
+
+# 2. 在你的项目根目录初始化（默认仅生成 3 个文件，零手写配置）
+cd your-project
+veriloop init
+
+# 3. 几秒内检查当前代码改动
+veriloop check --fast
 ```
+
+检测到问题时，终端会直接给出可读的报错和修复方向：
+
+```text
+veriloop check (fast) | tier=standard | policy=base:main | changed=4 file(s)
+------------------------------------------------------------------------
+[FAIL   ] gate-1-architecture: 1 error(s), 0 warning(s).
+  - [ERROR] arch:no-domain-to-infrastructure @ backend/domain/badge.py:8
+      Module 'domain' must not import from 'infrastructure'.
+[FAIL   ] gate-2-integrity: 2 error(s), 0 warning(s).
+  - [ERROR] integrity:protected-path-edit @ .veriloop/dismissed.md:1
+  - [ERROR] integrity:forbidden-skip-marker @ tests/test_badge.py:16
+[WARN   ] gate-4-contract: Monitored 1 contract group(s): 1 triggered.
+------------------------------------------------------------------------
+Result: 3 error(s), 1 warning(s) | exit_code=1
+```
+
+想先在一个安全沙盒里体验拦截 6 个真实 Bug 的效果？
+
+```bash
+python examples/fullstack-demo/setup_demo.py --target /tmp/veriloop-demo
+cd /tmp/veriloop-demo && veriloop check --fast --base main
+```
+
+-> 完整安装、日常使用与排错： [快速上手指南](./docs/zh-CN/getting-started.md) | [1 分钟全栈演练 Demo](./examples/fullstack-demo/README.zh-CN.md)
+
+---
+
+### 方式三：搭配你的 AI 编程工具使用
+
+想开启完整架构边界、项目规则库、`CLAUDE.md` 和本地 `pre-push` 检查？随时无损升级（绝不覆盖你写好的规则）：
+
+```bash
+veriloop init --tier standard --with-claude --with-hook
+```
+
+- **Antigravity / Claude Code**：将本仓库作为插件挂载后，可直接调用内置斜杠技能（`/aicr` 隔离评审、`/solo-signoff` 终审简报、`/evolve` 踩坑沉淀、`/doc-garden` 规则体检）。
+- **Cursor / Windsurf / Codex CLI / Copilot / Gemini CLI**：AI 会自动读取根目录生成的 `AGENTS.md`，在交付代码前主动跑 `veriloop check --fast`。
+- **异构跨模型复审（可选）**：用 `veriloop bundle` + `veriloop review --reviewer-cmd ...` 让另一个只读模型审查主模型写的代码，减少“自己审自己”的盲区。
+
+-> 各 AI 工具详细接入步骤： [AI 编程工具接入指南](./docs/zh-CN/ai-agents.md)
+
+---
 
 ## 文档导航
 
-- [定稿执行规范](./docs/EXECUTION-SPEC.md)
-- [模块化设计文档 (`00..04`)](./docs/design/00-architecture-overview.md)
-- [贡献指南](./CONTRIBUTING.md)
-- [安全边界说明](./SECURITY.md)
-- [变更日志](./CHANGELOG.md)
+| 文档 | 内容说明 |
+| :--- | :--- |
+| [快速上手与日常流程](./docs/zh-CN/getting-started.md) | 安装、`lite` -> `standard` -> `team` 升级路径、日常怎么跑、Demo 与常见报错排查 |
+| [GitHub Actions 接入指南](./docs/zh-CN/github-actions.md) | 零密钥模板、SARIF 扫描、AI PR 评论、完整输入/输出参数表、Fork PR 与企业版说明 |
+| [AI 编程工具接入指南](./docs/zh-CN/ai-agents.md) | Claude Code / Antigravity / Cursor / Codex 配置、内置 Skills 用法与跨模型评审 |
+| [5 维门禁、配置与 CLI 速查](./docs/zh-CN/configuration-and-gates.md) | 5 道门禁大白话详解、`profile.yaml` 与 `architecture.yaml` 配置示例、命令行速查表 |
+| [架构与安全总览](./docs/zh-CN/architecture.md) | 5 层代码架构、6 项安全与闭环设计原理、多语言适配器说明 |
+
+### 社区与项目文档
+
+- [1 分钟全栈演练 Demo](./examples/fullstack-demo/README.zh-CN.md) — 一键拉起含 6 个植入问题的沙盒仓库
+- [贡献指南](./CONTRIBUTING.zh-CN.md) — 本地开发环境、工程规范、扩展语言适配器
+- [安全策略](./SECURITY.zh-CN.md) — 威胁模型、基线策略保护原理与漏洞上报
+- [变更日志 (Changelog)](./CHANGELOG.md) — 版本发布记录（英文）
 
 ## 许可证
 
