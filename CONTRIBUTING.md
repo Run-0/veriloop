@@ -45,7 +45,7 @@ veriloop check --full --base HEAD
    - `supports(self, files: list[str]) -> bool`
    - `extract_imports(self, repo_root: Path, target_files: list[str], all_repo_files: list[str]) -> AdapterScanResult`
 2. Prefer native AST or official toolchain output (`mode="ast"` or `mode="tool"`). If shipping a static fallback, set `mode="fallback"` and document its limitations in `AdapterScanResult.notes`. Never execute binaries from untrusted target repository directories (such as `node_modules/.bin/`).
-3. Register the adapter in `get_registered_adapters()` in `src/veriloop/adapters/base.py` (or call `register_adapter()` for external plugins).
+3. Register the adapter in `get_registered_adapters()` in `src/veriloop/adapters/__init__.py` (or call `register_adapter()` for external plugins).
 4. Add unit tests covering positive imports, negative cases, and graceful skipping when optional toolchains are absent.
 
 ---

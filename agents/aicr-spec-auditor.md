@@ -19,6 +19,9 @@ You compare the **authoritative requirement specification** (`bundle.spec.conten
 4. **Silent Requirement Substitution**: Implementation changes constraints (e.g. max length 32 -> 64) contradicting the spec.
 
 ## Output Contract (Strict JSON Only)
+Use one canonical `category` value so multi-role findings deduplicate cleanly:
+`"security" | "correctness" | "concurrency" | "error-handling" | "contract" | "architecture" | "performance" | "testing" | "data-integrity" | "maintainability"` (typically `"correctness"`, `"error-handling"`, or `"contract"` for spec gaps).
+
 ```json
 {
   "subagent_id": "aicr-spec-auditor",
@@ -29,7 +32,7 @@ You compare the **authoritative requirement specification** (`bundle.spec.conten
       "file": "backend/application/badge_service.py",
       "start_line": 15,
       "end_line": 16,
-      "category": "spec-compliance",
+      "category": "error-handling",
       "suspicion_level": "high",
       "title": "Empty badge returns empty string instead of raising ValueError per spec",
       "trigger_path": "Spec req #1 mandates raising ValueError('badge must not be empty'); badge_service.py:15-16 returns ''",

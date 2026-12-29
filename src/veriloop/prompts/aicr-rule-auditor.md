@@ -19,6 +19,9 @@ You verify that proposed changes comply with the repository's **base-branch poli
 - Do not duplicate issues already reported by deterministic `guardrail_summary` unless you uncover a deeper semantic root cause.
 
 ## Output Contract (Strict JSON Only)
+Use one canonical `category` value so multi-role findings deduplicate cleanly:
+`"security" | "correctness" | "concurrency" | "error-handling" | "contract" | "architecture" | "performance" | "testing" | "data-integrity" | "maintainability"`.
+
 ```json
 {
   "subagent_id": "aicr-rule-auditor",
@@ -29,7 +32,7 @@ You verify that proposed changes comply with the repository's **base-branch poli
       "file": "path/to/file.py",
       "start_line": 10,
       "end_line": 15,
-      "category": "pitfall-recurrence",
+      "category": "security",
       "suspicion_level": "high",
       "title": "Recurrence of PIT-0001 ...",
       "trigger_path": "...",

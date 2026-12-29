@@ -122,6 +122,8 @@ _ARCH_TOP_KEYS = frozenset(
         "contract_groups",
         "semgrep",
         "fast_full_graph_max_source_files",
+        "detect_file_cycles",
+        "file_cycle_level",
         "path_aliases",
     }
 )
@@ -524,6 +526,22 @@ def validate_architecture_dict(raw: dict[str, Any] | None) -> list[str]:
             min_value=1,
         )
 
+    if "detect_file_cycles" in raw:
+        _coerce_bool(
+            raw.get("detect_file_cycles"),
+            f"{ARCH_REL_PATH}:detect_file_cycles",
+            True,
+            warnings,
+        )
+
+    if "file_cycle_level" in raw and raw.get("file_cycle_level") is not None:
+        fc_lvl = raw.get("file_cycle_level")
+        if not isinstance(fc_lvl, str) or fc_lvl.strip().upper() not in ("ERROR", "WARNING"):
+            warnings.append(
+                f"{ARCH_REL_PATH}:file_cycle_level: "
+                f"invalid level {fc_lvl!r} (expected 'ERROR' or 'WARNING'); using 'WARNING'."
+            )
+
     path_aliases = raw.get("path_aliases")
     if path_aliases is not None and not isinstance(path_aliases, dict):
         warnings.append(
@@ -692,12 +710,14 @@ class DismissedEntry:
 _DISM_HEADING_RE = re.compile(r"^###\s+(DISM-\d+)\s*\|\s*(.+)$")
 _DISM_FIELD_RE = re.compile(r"^-\s+\*\*(.+?)\*\*:\s*(.+)$")
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
 def parse_dismissed_md(text: str | None, *, today: dt.date | None = None) -> list[DismissedEntry]:
-    """Parse structured `.veriloop/dismissed.md` entries."""
+    """Parse structured `.veriloop/dismissed.md` entries (ignoring HTML comments)."""
     if not text:
         return []
+    cleaned_text = _HTML_COMMENT_RE.sub("", text)
     now = today or dt.date.today()
     entries: list[DismissedEntry] = []
     current: dict[str, str] | None = None
@@ -729,7 +749,7 @@ def parse_dismissed_md(text: str | None, *, today: dt.date | None = None) -> lis
         )
         current = None
 
-    for raw_line in text.splitlines():
+    for raw_line in cleaned_text.splitlines():
         line = raw_line.strip()
         hm = _DISM_HEADING_RE.match(line)
         if hm:

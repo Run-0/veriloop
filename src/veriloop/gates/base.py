@@ -157,10 +157,24 @@ class CheckReport:
             f"veriloop check ({self.mode}) | tier={self.tier} | policy={self.policy_source} | changed={len(self.changed_files)} file(s)"
         ]
         if self.policy_modified_in_diff:
-            lines.append(
-                "WARNING [SEC-1]: Policy file modified in current diff "
-                f"({', '.join(self.policy_modified_in_diff)}); review executed against base policy."
-            )
+            modified_list = ", ".join(self.policy_modified_in_diff)
+            if "first-init" in self.policy_source:
+                lines.append(
+                    "NOTE [SEC-1]: Policy file added/modified in current diff "
+                    f"({modified_list}); base ref has no .veriloop/ policy yet, so working-tree "
+                    "policy was loaded in first-init mode. SEC-1 enforcement against base will "
+                    "activate once merged."
+                )
+            elif self.policy_source.startswith("working_tree"):
+                lines.append(
+                    "WARNING [SEC-1]: Policy file modified in current diff "
+                    f"({modified_list}); loaded working-tree policy ({self.policy_source})."
+                )
+            else:
+                lines.append(
+                    "WARNING [SEC-1]: Policy file modified in current diff "
+                    f"({modified_list}); review executed against base policy."
+                )
         for cfg_warn in self.config_warnings:
             lines.append(f"WARNING [CONFIG]: {cfg_warn}")
         lines.append("-" * 72)

@@ -12,11 +12,23 @@ from veriloop import __version__
 from veriloop.config import PolicyBundle
 from veriloop.constants import REPORTS_DIR_REL
 from veriloop.context import RunContext
-from veriloop.git_utils import get_head_sha, to_posix
+from veriloop.git_utils import get_dirty_paths, get_head_sha, to_posix
 from veriloop.review.incremental import reconcile_open_findings
 from veriloop.sarif import SarifItem, build_sarif_document
 
 _SEVERITY_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+_ASCII_TOK_RE = re.compile(r"[a-z0-9_]+")
+_CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+")
+_UNICODE_WORD_RE = re.compile(r"[^\W_]+")
+
+
+def _format_rel_or_posix(path: Path, repo_root: Path | None) -> str:
+    if repo_root is not None:
+        try:
+            return to_posix(path.resolve().relative_to(repo_root.resolve()))
+        except (OSError, ValueError):
+            pass
+    return to_posix(path)
 
 
 def _normalize_severity(raw: Any) -> str:
@@ -27,36 +39,85 @@ def _normalize_severity(raw: Any) -> str:
     return mapping.get(val, "P2")
 
 
-def _extract_items_from_input(path: Path) -> list[dict[str, Any]]:
-    raw_text = path.read_text(encoding="utf-8", errors="replace").strip()
+def _extract_items_from_input_safe(path: Path) -> tuple[list[dict[str, Any]], str | None]:
+    """Read and parse one reviewer/judge JSON file without crashing the pipeline (VL-H4)."""
+    try:
+        raw_text = path.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        return [], f"{type(exc).__name__}: {str(exc)[:200]}"
     if not raw_text:
-        return []
-    data = json.loads(raw_text)
+        return [], "Empty JSON file"
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        return [], f"JSONDecodeError: {str(exc)[:200]}"
+
     items: list[dict[str, Any]] = []
     if isinstance(data, list):
         for entry in data:
             if isinstance(entry, dict):
-                items.append(dict(entry))
-    elif isinstance(data, dict):
+                copy = dict(entry)
+                copy.setdefault("subagent_id", path.stem)
+                items.append(copy)
+        return items, None
+    if isinstance(data, dict):
         subagent = str(data.get("subagent_id") or data.get("reviewer") or path.stem)
+        for list_key in ("suspicions", "findings", "candidates"):
+            if list_key in data and not isinstance(data[list_key], list):
+                return (
+                    [],
+                    f"Malformed JSON field `{list_key}`: expected array, got {type(data[list_key]).__name__}",
+                )
         candidates = data.get("suspicions") or data.get("findings") or data.get("candidates") or []
-        if isinstance(candidates, list):
-            for entry in candidates:
-                if isinstance(entry, dict):
-                    copy = dict(entry)
-                    copy.setdefault("subagent_id", subagent)
-                    items.append(copy)
+        for entry in candidates:
+            if isinstance(entry, dict):
+                copy = dict(entry)
+                copy.setdefault("subagent_id", subagent)
+                items.append(copy)
+        return items, None
+    return [], f"Malformed JSON root: expected object or array, got {type(data).__name__}"
+
+
+def _extract_items_from_input(path: Path) -> list[dict[str, Any]]:
+    items, _ = _extract_items_from_input_safe(path)
     return items
 
 
-def _load_all_inputs(input_paths: list[Path]) -> list[dict[str, Any]]:
+def _load_all_inputs_with_errors(
+    input_paths: list[Path],
+    repo_root: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     collected: list[dict[str, Any]] = []
-    for p in input_paths:
+    malformed: list[dict[str, str]] = []
+    for raw_p in input_paths:
+        p = raw_p
+        if not p.exists() and repo_root is not None and not p.is_absolute():
+            alt = repo_root / p
+            if alt.exists():
+                p = alt
         if p.is_dir():
-            for child in sorted(p.glob("*.json")):
-                collected.extend(_extract_items_from_input(child))
+            files = sorted(p.glob("*.json"))
         elif p.is_file():
-            collected.extend(_extract_items_from_input(p))
+            files = [p]
+        else:
+            continue
+        for child in files:
+            items, err = _extract_items_from_input_safe(child)
+            if err is not None:
+                malformed.append(
+                    {
+                        "path": _format_rel_or_posix(child, repo_root),
+                        "role": child.stem,
+                        "error": err,
+                    }
+                )
+            else:
+                collected.extend(items)
+    return collected, malformed
+
+
+def _load_all_inputs(input_paths: list[Path]) -> list[dict[str, Any]]:
+    collected, _ = _load_all_inputs_with_errors(input_paths)
     return collected
 
 
@@ -102,27 +163,186 @@ def _read_file_lines_safe(repo_root: Path, rel_path: str) -> list[str] | None:
 
 
 def _title_tokens(title: str) -> set[str]:
-    return {tok for tok in re.findall(r"[a-z0-9_]+", title.lower()) if len(tok) >= 3}
+    """Tokenize ASCII identifiers, non-ASCII words, and CJK character 2-grams (VL-M2)."""
+    lower = title.lower()
+    tokens: set[str] = {tok for tok in _ASCII_TOK_RE.findall(lower) if len(tok) >= 3}
+    for run in _CJK_RUN_RE.findall(lower):
+        if len(run) == 1:
+            tokens.add(run)
+        else:
+            for idx in range(len(run) - 1):
+                tokens.add(run[idx : idx + 2])
+    stripped_cjk = _CJK_RUN_RE.sub(" ", lower)
+    for tok in _UNICODE_WORD_RE.findall(stripped_cjk):
+        if not tok.isascii() and len(tok) >= 2:
+            tokens.add(tok)
+    return tokens
+
+
+def _collect_rule_ids(item: dict[str, Any]) -> list[str]:
+    ids: set[str] = set()
+    single = item.get("related_rule_id")
+    if single is not None and str(single).strip():
+        ids.add(str(single).strip())
+    for rid in _coerce_str_list(item.get("related_rule_ids")):
+        if rid.strip():
+            ids.add(rid.strip())
+    return sorted(ids)
+
+
+_CODE_SYMBOL_RE = re.compile(
+    r"\b(?:[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+|[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Z]{2,}[0-9]*_[A-Z0-9_]+)\b"
+)
+_CALL_SYMBOL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{3,})\s*\(")
+_DEDUP_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "when",
+        "into",
+        "without",
+        "instead",
+        "missing",
+        "invalid",
+        "error",
+        "errors",
+        "value",
+        "values",
+        "field",
+        "fields",
+        "line",
+        "lines",
+        "file",
+        "files",
+        "spec",
+        "code",
+        "data",
+        "type",
+        "types",
+        "check",
+        "checks",
+        "return",
+        "returns",
+        "function",
+        "method",
+        "class",
+        "input",
+        "output",
+        "null",
+        "none",
+        "true",
+        "false",
+        "empty",
+        "per",
+        "not",
+        "may",
+        "can",
+    }
+)
+
+
+def _file_noise_tokens(rel_file: str) -> set[str]:
+    """Return filename/path tokens for a candidate file so shared file mentions don't trigger false merges."""
+    posix = to_posix(rel_file).lower()
+    noise: set[str] = set()
+    if not posix:
+        return noise
+    for seg in posix.split("/"):
+        stem = seg.rsplit(".", 1)[0]
+        for cand in (seg, stem):
+            if cand:
+                noise.add(cand)
+                for part in re.findall(r"[a-z0-9]+", cand):
+                    if len(part) >= 3:
+                        noise.add(part)
+    return noise
+
+
+def _extract_code_symbols(item: dict[str, Any], file_noise: set[str]) -> set[str]:
+    text = f"{item.get('title', '')} {item.get('trigger_path', '')}"
+    syms: set[str] = set()
+    for tok in _CODE_SYMBOL_RE.findall(text):
+        low = tok.lower()
+        if len(low) >= 4 and low not in _DEDUP_STOPWORDS and low not in file_noise:
+            syms.add(low)
+    for tok in _CALL_SYMBOL_RE.findall(text):
+        low = tok.lower()
+        if len(low) >= 4 and low not in _DEDUP_STOPWORDS and low not in file_noise:
+            syms.add(low)
+    return syms
+
+
+def _extract_context_tokens(item: dict[str, Any], file_noise: set[str]) -> set[str]:
+    text = f"{item.get('title', '')} {item.get('trigger_path', '')}"
+    return {
+        tok
+        for tok in _title_tokens(text)
+        if tok not in _DEDUP_STOPWORDS and tok not in file_noise
+    }
 
 
 def _are_duplicates(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    if to_posix(str(a.get("file", ""))) != to_posix(str(b.get("file", ""))):
+    file_a = to_posix(str(a.get("file", "")))
+    file_b = to_posix(str(b.get("file", "")))
+    if file_a != file_b:
         return False
-    a_start, a_end = int(a.get("start_line", 1)), int(a.get("end_line", 1))
-    b_start, b_end = int(b.get("start_line", 1)), int(b.get("end_line", 1))
-    # Overlapping or within 3 lines
-    if a_start > b_end + 3 or b_start > a_end + 3:
+    a_start = int(a.get("start_line", 1))
+    a_end = max(a_start, int(a.get("end_line", a_start)))
+    b_start = int(b.get("start_line", 1))
+    b_end = max(b_start, int(b.get("end_line", b_start)))
+
+    # Distance between line intervals (0 when overlapping or touching)
+    if a_start > b_end:
+        line_distance = a_start - b_end
+    elif b_start > a_end:
+        line_distance = b_start - a_end
+    else:
+        line_distance = 0
+
+    if line_distance > 5:
         return False
+
     cat_a = str(a.get("category", "")).lower().strip()
     cat_b = str(b.get("category", "")).lower().strip()
-    if cat_a and cat_b and cat_a == cat_b:
+    if cat_a and cat_b and cat_a == cat_b and line_distance <= 3:
         return True
+
     toks_a = _title_tokens(str(a.get("title", "")))
     toks_b = _title_tokens(str(b.get("title", "")))
-    if not toks_a or not toks_b:
+    title_union = toks_a | toks_b
+    title_jaccard = (len(toks_a & toks_b) / len(title_union)) if title_union else 0.0
+
+    # (c) Strong title similarity with nearby lines (<= 5 lines apart, incl. CJK 2-grams)
+    if title_jaccard >= 0.45:
+        return True
+
+    overlap_lines = max(0, min(a_end, b_end) - max(a_start, b_start) + 1)
+    union_lines = max(1, max(a_end, b_end) - min(a_start, b_start) + 1)
+    iou = overlap_lines / union_lines
+
+    if iou < 0.55:
         return False
-    overlap = len(toks_a & toks_b) / max(1, min(len(toks_a), len(toks_b)))
-    return overlap >= 0.5
+
+    # Cross-category overlapping spans require both strong IoU and semantic agreement (VL-M1)
+    file_noise = _file_noise_tokens(file_a)
+    shared_syms = _extract_code_symbols(a, file_noise) & _extract_code_symbols(b, file_noise)
+    shared_ctx_toks = _extract_context_tokens(a, file_noise) & _extract_context_tokens(b, file_noise)
+    has_semantic_link = len(shared_syms) >= 1 or len(shared_ctx_toks) >= 2
+
+    # (a) Strong span alignment (IoU >= 0.55) + title Jaccard >= 0.20 or shared code symbol / >=2 context tokens
+    if title_jaccard >= 0.20 or has_semantic_link:
+        return True
+
+    # (b) Near-identical spans (IoU >= 0.75) + modest title Jaccard >= 0.12
+    if iou >= 0.75 and title_jaccard >= 0.12:
+        return True
+
+    return False
 
 
 def _match_dismissed(policy: PolicyBundle, item: dict[str, Any]) -> str | None:
@@ -135,9 +355,68 @@ def _match_dismissed(policy: PolicyBundle, item: dict[str, Any]) -> str | None:
     return None
 
 
+def _hydrate_scoped_audit_files(
+    scoped_files: list[dict[str, Any]],
+    bundles_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Fill missing `numbered_content` on lightweight audit index entries from shard JSONs."""
+    if not bundles_dir or not bundles_dir.is_dir():
+        return scoped_files
+    missing_paths = {
+        to_posix(str(entry.get("path", "")))
+        for entry in scoped_files
+        if isinstance(entry, dict) and entry.get("path") and "numbered_content" not in entry
+    }
+    if not missing_paths:
+        return scoped_files
+
+    shard_cache: dict[str, dict[str, dict[str, Any]]] = {}
+
+    def _load_shard(shard_file: Path) -> dict[str, dict[str, Any]]:
+        key = str(shard_file)
+        if key not in shard_cache:
+            mapping: dict[str, dict[str, Any]] = {}
+            if shard_file.is_file():
+                try:
+                    sdata = json.loads(shard_file.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(sdata, dict):
+                        for af in sdata.get("audit_files") or []:
+                            if isinstance(af, dict) and af.get("path"):
+                                mapping[to_posix(str(af["path"]))] = af
+                except (OSError, ValueError):
+                    pass
+            shard_cache[key] = mapping
+        return shard_cache[key]
+
+    hydrated: list[dict[str, Any]] = []
+    for entry in scoped_files:
+        if not isinstance(entry, dict) or "numbered_content" in entry:
+            hydrated.append(entry)
+            continue
+        p = to_posix(str(entry.get("path", "")))
+        found: dict[str, Any] | None = None
+        shard_id = entry.get("shard_id")
+        if isinstance(shard_id, str) and shard_id.strip():
+            found = _load_shard(bundles_dir / f"{shard_id.strip()}.json").get(p)
+        if found is None:
+            for sf in sorted(bundles_dir.glob("audit-shard-*.json")):
+                found = _load_shard(sf).get(p)
+                if found is not None:
+                    break
+        if found is not None:
+            merged = dict(entry)
+            merged.update(found)
+            hydrated.append(merged)
+        else:
+            hydrated.append(entry)
+    return hydrated
+
+
 def slice_bundle_for_judge(
     bundle: dict[str, Any],
     prefiltered: dict[str, Any],
+    *,
+    bundles_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Build a lean judge bundle keeping only files/peers referenced by surviving candidates."""
     candidates = prefiltered.get("candidates") or []
@@ -158,6 +437,8 @@ def slice_bundle_for_judge(
         for entry in (bundle.get(files_key) or [])
         if isinstance(entry, dict) and to_posix(str(entry.get("path", ""))) in cand_files
     ]
+    if is_audit:
+        scoped_files = _hydrate_scoped_audit_files(scoped_files, bundles_dir)
 
     rel_pairs: list[dict[str, Any]] = []
     rel_peer_paths: set[str] = set()
@@ -207,15 +488,17 @@ def prefilter_candidates(
     base: str | None = None,
     out_path: Path | None = None,
     bundle_path: Path | None = None,
+    write_judge_bundle: bool = True,
 ) -> tuple[dict[str, Any], Path | None]:
     """Stage 2 deterministic prefilter: location check, ground-truth slice, dedupe, SEC-1 dismissed filter."""
     ctx = RunContext.resolve(repo_root, explicit_base=base)
     root = ctx.repo_root
     policy = ctx.policy
 
-    raw_items = _load_all_inputs(input_paths)
+    raw_items, malformed_files = _load_all_inputs_with_errors(input_paths, repo_root=root)
     valid_items: list[dict[str, Any]] = []
     invalid_locations: list[dict[str, Any]] = []
+    file_lines_cache: dict[str, list[str]] = {}
 
     for raw in raw_items:
         raw_rel = to_posix(str(raw.get("file", "")).strip())
@@ -227,6 +510,7 @@ def prefilter_candidates(
             invalid_locations.append({"reason": f"file does not exist: {raw_rel}", "raw": raw})
             continue
         rel_file, lines = resolved_pair
+        file_lines_cache[rel_file] = lines
         try:
             start_line = int(raw.get("start_line") or raw.get("line") or 0)
             end_line = int(raw.get("end_line") or start_line)
@@ -256,22 +540,55 @@ def prefilter_candidates(
         item["verified_source_snippet"] = verified_snippet
         subagent = str(item.get("subagent_id") or "unknown")
         item["corroborated_by"] = sorted(set([subagent] + _coerce_str_list(item.get("corroborated_by"))))
+        rule_ids = _collect_rule_ids(item)
+        item["related_rule_ids"] = rule_ids
+        if not item.get("related_rule_id") and rule_ids:
+            item["related_rule_id"] = rule_ids[0]
+        snippets = list(dict.fromkeys(_coerce_str_list(item.get("evidence_snippets"))))
+        if snippets or "evidence_snippets" in item:
+            item["evidence_snippets"] = snippets
         valid_items.append(item)
 
-    # Deduplicate overlapping suspicions
+    # Deduplicate overlapping suspicions (preserving rule IDs, evidence snippets, and re-slicing source)
     deduped: list[dict[str, Any]] = []
     deduped_merged_count = 0
     for item in valid_items:
         merged = False
         for existing in deduped:
             if _are_duplicates(existing, item):
-                existing["start_line"] = min(int(existing["start_line"]), int(item["start_line"]))
-                existing["end_line"] = max(int(existing["end_line"]), int(item["end_line"]))
+                prev_start = int(existing["start_line"])
+                prev_end = int(existing["end_line"])
+                new_start = min(prev_start, int(item["start_line"]))
+                new_end = max(prev_end, int(item["end_line"]))
+                existing["start_line"] = new_start
+                existing["end_line"] = new_end
                 existing["corroborated_by"] = sorted(
                     set(existing.get("corroborated_by", [])) | set(item.get("corroborated_by", []))
                 )
+                merged_rules = sorted(set(_collect_rule_ids(existing)) | set(_collect_rule_ids(item)))
+                existing["related_rule_ids"] = merged_rules
+                if not existing.get("related_rule_id") and merged_rules:
+                    existing["related_rule_id"] = merged_rules[0]
+                merged_snippets = list(
+                    dict.fromkeys(
+                        _coerce_str_list(existing.get("evidence_snippets"))
+                        + _coerce_str_list(item.get("evidence_snippets"))
+                    )
+                )
+                if merged_snippets:
+                    existing["evidence_snippets"] = merged_snippets
                 if len(str(item.get("trigger_path", ""))) > len(str(existing.get("trigger_path", ""))):
                     existing["trigger_path"] = item["trigger_path"]
+                if not str(existing.get("suggested_fix", "")).strip() and str(item.get("suggested_fix", "")).strip():
+                    existing["suggested_fix"] = item["suggested_fix"]
+                if new_start != prev_start or new_end != prev_end:
+                    lines = file_lines_cache.get(existing["file"])
+                    if lines:
+                        ctx_start = max(1, new_start - 2)
+                        ctx_end = min(len(lines), new_end + 2)
+                        existing["verified_source_snippet"] = "\n".join(
+                            f"{ln}: {lines[ln - 1]}" for ln in range(ctx_start, ctx_end + 1)
+                        )
                 deduped_merged_count += 1
                 merged = True
                 break
@@ -296,6 +613,7 @@ def prefilter_candidates(
         item["candidate_id"] = f"C-{idx:03d}"
         surviving.append(item)
 
+    malformed_paths = [m["path"] for m in malformed_files]
     payload: dict[str, Any] = {
         "version": 1,
         "stage": "prefilter",
@@ -308,32 +626,37 @@ def prefilter_candidates(
             "deduped_merged_count": deduped_merged_count,
             "policy_filtered_count": len(filtered_by_policy),
             "surviving_candidates": len(surviving),
+            "malformed_input_count": len(malformed_files),
+            "malformed_input_files": malformed_paths,
         },
+        "malformed_inputs": malformed_files,
         "filtered_by_policy": filtered_by_policy,
         "invalid_locations": invalid_locations,
         "candidates": surviving,
     }
 
-    if bundle_path:
-        judge_dest = root / REPORTS_DIR_REL / "bundles" / "aicr-judge.json"
+    if bundle_path and write_judge_bundle:
+        resolved_bundle = bundle_path if bundle_path.is_absolute() else (root / bundle_path)
+        bundles_dir = resolved_bundle.parent / "bundles"
+        judge_dest = bundles_dir / "aicr-judge.json"
         if not surviving:
             judge_dest.unlink(missing_ok=True)
-        else:
-            resolved_bundle = bundle_path if bundle_path.is_absolute() else (root / bundle_path)
-            if resolved_bundle.is_file():
-                try:
-                    bundle_data = json.loads(resolved_bundle.read_text(encoding="utf-8", errors="replace"))
-                    if isinstance(bundle_data, dict):
-                        judge_bundle = slice_bundle_for_judge(bundle_data, payload)
-                        judge_dest.parent.mkdir(parents=True, exist_ok=True)
-                        judge_dest.write_text(
-                            json.dumps(judge_bundle, indent=2, ensure_ascii=False) + "\n",
-                            encoding="utf-8",
-                            newline="\n",
-                        )
-                        payload["judge_bundle_path"] = to_posix(judge_dest.relative_to(root))
-                except (OSError, ValueError):
-                    pass
+        elif resolved_bundle.is_file():
+            try:
+                bundle_data = json.loads(resolved_bundle.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(bundle_data, dict):
+                    judge_bundle = slice_bundle_for_judge(
+                        bundle_data, payload, bundles_dir=bundles_dir
+                    )
+                    judge_dest.parent.mkdir(parents=True, exist_ok=True)
+                    judge_dest.write_text(
+                        json.dumps(judge_bundle, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                        newline="\n",
+                    )
+                    payload["judge_bundle_path"] = _format_rel_or_posix(judge_dest, root)
+            except (OSError, ValueError):
+                pass
 
     written: Path | None = None
     if out_path:
@@ -388,14 +711,41 @@ def _render_markdown(report: dict[str, Any], repo_root: Path) -> str:
         ),
         f"- **Inline Strong Signals**: {cov['inline_count']} (budget cap: {cov['max_inline_comments']})",
         f"- **Manual Confirmation (Collapsible)**: {cov['collapsible_count']}",
-        f"- **Filtered (Falsified / Policy Dismissed / Low Confidence / Invalid Line)**: "
-        f"{cov['falsified_count']} falsified, {cov['policy_filtered_count']} policy-dismissed, "
+        f"- **Filtered (Falsified / Duplicate / Inconclusive / Policy Dismissed / Low Confidence / Invalid Line)**: "
+        f"{cov['falsified_count']} falsified, {cov.get('duplicate_count', 0)} duplicate, "
+        f"{cov.get('inconclusive_count', 0)} inconclusive, {cov['policy_filtered_count']} policy-dismissed, "
         f"{cov['dropped_low_confidence_count']} low-confidence/P3, {cov['invalid_location_count']} invalid-location",
     ]
     if cov.get("policy_modified_in_diff"):
+        policy_src = str(cov.get("policy_source") or "")
+        if "first-init" in policy_src or "no-base" in policy_src:
+            lines.append(
+                f"- **SEC-1 Notice**: Policy file added/modified in current diff "
+                f"(`{', '.join(cov['policy_modified_in_diff'])}`); base ref has no `.veriloop/` policy yet, "
+                f"so working-tree policy was loaded (`{policy_src}`). Strict base-branch enforcement activates after merge."
+            )
+        elif "working_tree" in policy_src:
+            lines.append(
+                f"- **SEC-1 Notice**: Policy file modified in current diff "
+                f"(`{', '.join(cov['policy_modified_in_diff'])}`); policy loaded from working tree (`{policy_src}`)."
+            )
+        else:
+            lines.append(
+                f"- **SEC-1 Alert**: Policy file modified in current diff "
+                f"(`{', '.join(cov['policy_modified_in_diff'])}`); review executed against base policy (`{policy_src}`)."
+            )
+    if cov.get("malformed_input_files"):
         lines.append(
-            f"- **SEC-1 Alert**: Policy file modified in current diff "
-            f"(`{', '.join(cov['policy_modified_in_diff'])}`); review executed against base policy."
+            f"- **Malformed Input Files (Skipped)**: "
+            f"`{', '.join(cov['malformed_input_files'])}`"
+        )
+    if cov.get("missing_candidate_ids"):
+        pref_total = cov.get("prefiltered_count")
+        total_str = str(pref_total) if pref_total is not None else str(len(cov["missing_candidate_ids"]))
+        lines.append(
+            f"- **Incomplete Judge Coverage Warning**: {len(cov['missing_candidate_ids'])} of {total_str} "
+            f"prefiltered candidate(s) missing from judge output "
+            f"(`{', '.join(cov['missing_candidate_ids'])}`)."
         )
     if cov.get("failed_roles"):
         failed_summary = ", ".join(
@@ -493,6 +843,58 @@ def _resolve_trusted_review_mode(
     return "diff"
 
 
+def _discover_prefiltered_payload(
+    root: Path,
+    prefiltered_path: Path | None,
+    bundle_path: Path | None,
+    input_paths: list[Path],
+) -> dict[str, Any] | None:
+    """Locate Stage 2 prefiltered payload for Stage 4 candidate completeness checks (VL-M7)."""
+    candidates_to_check: list[tuple[Path, bool]] = []
+    if prefiltered_path is not None:
+        resolved_p = prefiltered_path if prefiltered_path.is_absolute() else (root / prefiltered_path)
+        candidates_to_check.append((resolved_p, False))
+    elif bundle_path is not None:
+        resolved_b = bundle_path if bundle_path.is_absolute() else (root / bundle_path)
+        candidates_to_check.append((resolved_b.parent / "bundles" / "aicr-judge.json", True))
+        candidates_to_check.append((resolved_b.parent / "prefiltered.json", False))
+        candidates_to_check.append((resolved_b.parent / "prefiltered-candidates.json", False))
+    elif input_paths:
+        first = input_paths[0]
+        if not first.exists() and not first.is_absolute() and (root / first).exists():
+            first = root / first
+        parent = first if first.is_dir() else first.parent
+        candidates_to_check.append((parent / "prefiltered.json", False))
+        candidates_to_check.append((parent / "prefiltered-candidates.json", False))
+        reports_dir = root / REPORTS_DIR_REL
+        try:
+            parent_res = parent.resolve()
+            reports_res = reports_dir.resolve()
+            in_reports_subdir = parent_res != reports_res and parent_res.is_relative_to(reports_res)
+        except OSError:
+            in_reports_subdir = False
+        if in_reports_subdir:
+            candidates_to_check.append((reports_dir / "prefiltered.json", False))
+            candidates_to_check.append((reports_dir / "prefiltered-candidates.json", False))
+
+    for cand_path, is_judge_bundle in candidates_to_check:
+        if not cand_path.is_file():
+            continue
+        try:
+            data = json.loads(cand_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if is_judge_bundle:
+            pf = data.get("prefiltered")
+            if isinstance(pf, dict) and isinstance(pf.get("candidates"), list):
+                return pf
+        elif data.get("stage") == "prefilter" and isinstance(data.get("candidates"), list):
+            return data
+    return None
+
+
 def render_report(
     repo_root: Path | None,
     input_paths: list[Path],
@@ -505,6 +907,7 @@ def render_report(
     failed_roles: dict[str, str] | None = None,
     review_mode: str | None = None,
     bundle_path: Path | None = None,
+    prefiltered_path: Path | None = None,
 ) -> dict[str, Any]:
     """Stage 4 deterministic synthesizer: threshold triage, display budget, Markdown/SARIF, state update."""
     ctx = RunContext.resolve(repo_root, explicit_base=base)
@@ -523,19 +926,69 @@ def render_report(
     max_inline = review_cfg.audit_max_findings if is_audit else review_cfg.max_inline_comments
     max_retries = policy.profile_cfg.loop.max_auto_fix_retries
 
-    raw_items = _load_all_inputs(input_paths)
+    raw_items, malformed_files = _load_all_inputs_with_errors(input_paths, repo_root=root)
+
+    # VL-M7: Stage 2 -> Stage 4 candidate ID completeness verification
+    prefiltered_payload = _discover_prefiltered_payload(root, prefiltered_path, bundle_path, input_paths)
+    prefiltered_count: int | None = None
+    missing_candidate_ids: list[str] = []
+    if prefiltered_payload is not None:
+        expected_ids: list[str] = []
+        for cand in prefiltered_payload.get("candidates") or []:
+            if isinstance(cand, dict):
+                cid = str(cand.get("candidate_id") or cand.get("id") or "").strip()
+                if cid:
+                    expected_ids.append(cid)
+        prefiltered_count = len(expected_ids)
+        seen_ids: set[str] = set()
+        for raw in raw_items:
+            for id_key in ("candidate_id", "id"):
+                val = str(raw.get(id_key) or "").strip()
+                if val:
+                    seen_ids.add(val)
+        missing_candidate_ids = [cid for cid in expected_ids if cid not in seen_ids]
+        # Carry forward any malformed Stage 1 candidate files recorded during prefilter
+        seen_malformed = {m["path"] for m in malformed_files}
+        for prev_m in prefiltered_payload.get("malformed_inputs") or []:
+            if isinstance(prev_m, dict) and prev_m.get("path") and prev_m["path"] not in seen_malformed:
+                malformed_files.append(
+                    {
+                        "path": str(prev_m["path"]),
+                        "role": str(prev_m.get("role") or Path(str(prev_m["path"])).stem),
+                        "error": str(prev_m.get("error") or "malformed JSON"),
+                    }
+                )
+                seen_malformed.add(str(prev_m["path"]))
+
+    effective_failed_roles: dict[str, str] = dict(failed_roles or {})
+    for mf in malformed_files:
+        role_key = mf["role"] or mf["path"]
+        if role_key in effective_failed_roles:
+            role_key = mf["path"]
+        effective_failed_roles[role_key] = f"malformed input ({mf['path']}): {mf['error']}"
+
     inline_candidates: list[dict[str, Any]] = []
     collapsible: list[dict[str, Any]] = []
 
     falsified_count = 0
+    duplicate_count = 0
+    inconclusive_count = 0
     policy_filtered_count = 0
     invalid_location_count = 0
     dropped_low_conf_count = 0
 
     for raw in raw_items:
-        verdict = str(raw.get("status", "confirmed")).lower().strip()
+        # VL-H7: Strict allowlist — ONLY explicit `"confirmed"` enters the confirmed/SARIF/state flow
+        raw_verdict = raw.get("status") if raw.get("status") is not None else raw.get("verdict")
+        verdict = str(raw_verdict or "").lower().strip()
         if verdict in ("falsified", "rejected", "dismissed"):
             falsified_count += 1
+            continue
+        if verdict in ("duplicate", "merged"):
+            duplicate_count += 1
+            continue
+        if verdict != "confirmed":
+            inconclusive_count += 1
             continue
 
         raw_rel = to_posix(str(raw.get("file", "")).strip())
@@ -567,6 +1020,11 @@ def render_report(
             conf = 0
         conf = max(0, min(100, conf))
 
+        rule_ids = _collect_rule_ids(raw)
+        primary_rule = raw.get("related_rule_id")
+        if (primary_rule is None or not str(primary_rule).strip()) and rule_ids:
+            primary_rule = rule_ids[0]
+
         normalized = {
             "id": str(raw.get("id") or raw.get("candidate_id") or ""),
             "file": rel_file,
@@ -579,7 +1037,8 @@ def render_report(
             "trigger_path": str(raw.get("trigger_path", "")),
             "suggested_fix": str(raw.get("suggested_fix", "")),
             "falsification_notes": str(raw.get("falsification_notes", "")),
-            "related_rule_id": raw.get("related_rule_id"),
+            "related_rule_id": primary_rule,
+            "related_rule_ids": rule_ids,
             "corroborated_by": _coerce_str_list(raw.get("corroborated_by")),
             "owners": policy.resolve_owners(rel_file),
         }
@@ -607,18 +1066,26 @@ def render_report(
     has_p0_p1 = any(item["severity"] in ("P0", "P1") for item in inline_candidates)
     if has_p0_p1 or policy.policy_modified_in_diff:
         risk_level = "HIGH"
-    elif inline_candidates or collapsible or failed_roles:
+    elif inline_candidates or collapsible or effective_failed_roles or missing_candidate_ids:
         risk_level = "MEDIUM"
     else:
         risk_level = "LOW"
 
+    # VL-L3: Do not falsely stamp `last_reviewed_sha = HEAD` when reviewed files have uncommitted edits
+    dirty_paths = {
+        p for p in get_dirty_paths(root) if not p.startswith(f"{REPORTS_DIR_REL}/")
+    }
+    reviewed_paths = {c.path for c in changes} | {item["file"] for item in inline_candidates}
+    working_tree_dirty = bool(dirty_paths & reviewed_paths) if reviewed_paths else bool(dirty_paths)
+
     newly_resolved: list[dict[str, Any]] = []
-    if update_state and not is_audit and not failed_roles:
+    if update_state and not is_audit and not effective_failed_roles and not missing_candidate_ids:
         _, newly_resolved = reconcile_open_findings(
             root,
             inline_candidates,
             head_sha=get_head_sha(root),
             max_retries=max_retries,
+            working_tree_dirty=working_tree_dirty,
         )
 
     audited_files_count: int | None = None
@@ -636,15 +1103,21 @@ def render_report(
         "policy_source": policy.policy_source,
         "policy_modified_in_diff": policy.policy_modified_in_diff,
         "changed_files_count": len(changes),
+        "working_tree_dirty": working_tree_dirty,
         "inline_count": len(inline_comments),
         "overflow_count": len(overflow_comments),
         "collapsible_count": len(collapsible),
         "max_inline_comments": max_inline,
         "falsified_count": falsified_count,
+        "duplicate_count": duplicate_count,
+        "inconclusive_count": inconclusive_count,
         "policy_filtered_count": policy_filtered_count,
         "invalid_location_count": invalid_location_count,
         "dropped_low_confidence_count": dropped_low_conf_count,
-        "failed_roles": dict(failed_roles or {}),
+        "malformed_input_files": [m["path"] for m in malformed_files],
+        "prefiltered_count": prefiltered_count,
+        "missing_candidate_ids": missing_candidate_ids,
+        "failed_roles": effective_failed_roles,
     }
     if audited_files_count is not None:
         coverage_dict["audited_files_count"] = audited_files_count

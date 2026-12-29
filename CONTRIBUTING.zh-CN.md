@@ -45,7 +45,7 @@ veriloop check --full --base HEAD
    - `supports(self, files: list[str]) -> bool`
    - `extract_imports(self, repo_root: Path, target_files: list[str], all_repo_files: list[str]) -> AdapterScanResult`
 2. 优先使用语言原生 AST 或官方工具链输出（`mode="ast"` 或 `mode="tool"`）；如提供静态正则降级方案，需标注 `mode="fallback"` 并在 `AdapterScanResult.notes` 中写清边界限制。严禁执行未受信任目标仓库目录中的二进制文件（如 `node_modules/.bin/`）。
-3. 在 `src/veriloop/adapters/base.py` 的 `get_registered_adapters()` 中注册适配器（外部插件可调用 `register_adapter()`）。
+3. 在 `src/veriloop/adapters/__init__.py` 的 `get_registered_adapters()` 中注册适配器（外部插件可调用 `register_adapter()`）。
 4. 补充单元测试，覆盖正常 import、反向违规以及缺失外部工具链时的优雅降级/跳过。
 
 ---

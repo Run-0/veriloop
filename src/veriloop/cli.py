@@ -98,11 +98,28 @@ def _cmd_bundle(args: argparse.Namespace) -> int:
     )
     if bundle.get("role_bundles"):
         total_slices = sum(len(v) for v in bundle["role_bundles"].values())
-        print(f"Role slices written: {total_slices} file(s) under .veriloop/reports/bundles/")
-    if bundle["policy"]["policy_modified_in_diff"]:
-        print(
-            "WARNING [SEC-1]: Policy file modified in current diff; bundle loaded base policy."
+        bundles_display = (
+            (Path(written).parent / "bundles").as_posix()
+            if args.out
+            else ".veriloop/reports/bundles"
         )
+        print(f"Role slices written: {total_slices} file(s) under {bundles_display}/")
+    if bundle["policy"]["policy_modified_in_diff"]:
+        pol_src = str(bundle["policy"].get("policy_source") or "")
+        if "first-init" in pol_src:
+            print(
+                "NOTE [SEC-1]: Policy file added/modified in current diff; base ref has no .veriloop/ "
+                "policy yet, so bundle loaded working-tree policy in first-init mode. "
+                "SEC-1 enforcement against base will activate once merged."
+            )
+        elif pol_src.startswith("working_tree"):
+            print(
+                f"WARNING [SEC-1]: Policy file modified in current diff; bundle loaded working-tree policy ({pol_src})."
+            )
+        else:
+            print(
+                "WARNING [SEC-1]: Policy file modified in current diff; bundle loaded base policy."
+            )
     return 0
 
 
@@ -141,6 +158,7 @@ def _cmd_synthesize(args: argparse.Namespace) -> int:
         update_state=not args.no_state_update,
         review_mode=args.mode,
         bundle_path=bundle_p,
+        prefiltered_path=Path(args.prefiltered) if args.prefiltered else None,
     )
     cov = report["coverage"]
     print(
@@ -153,19 +171,22 @@ def _cmd_synthesize(args: argparse.Namespace) -> int:
 
 
 def _cmd_state(args: argparse.Namespace) -> int:
+    from veriloop.config import load_policy
     from veriloop.git_utils import find_repo_root
     from veriloop.review.incremental import load_review_state, record_fix_attempt, reset_review_state
 
     root = find_repo_root(Path(args.path) if args.path else None)
+    policy = load_policy(root, base_ref=None)
+    max_retries = policy.profile_cfg.loop.max_auto_fix_retries
     if args.reset:
-        state = reset_review_state(root)
+        state = reset_review_state(root, max_retries=max_retries)
         print(json.dumps(state, indent=2, ensure_ascii=False))
         return 0
     if args.record_fix_attempt:
-        attempts, tripped = record_fix_attempt(root)
+        attempts, tripped = record_fix_attempt(root, max_retries=max_retries)
         print(f"auto_fix_retries={attempts} circuit_breaker_tripped={tripped}")
         return 2 if tripped else 0
-    state = load_review_state(root)
+    state = load_review_state(root, max_retries=max_retries)
     print(json.dumps(state, indent=2, ensure_ascii=False))
     return 0
 
@@ -255,6 +276,15 @@ def _cmd_rules_check(args: argparse.Namespace) -> int:
         f"veriloop rules-check (read-only preview) | files={len(target_files)} | "
         f"rule_files={len(meta['pattern_rule_files'])} | rules={meta['pattern_rule_count']}"
     )
+    relaxed = [str(rid) for rid in (meta.get("scope_relaxed_rule_ids") or []) if str(rid)]
+    if relaxed:
+        preview_ids = ", ".join(relaxed[:10])
+        suffix = f" (+{len(relaxed) - 10} more)" if len(relaxed) > 10 else ""
+        print(
+            f"NOTE [PREVIEW]: {len(relaxed)} rule(s) with `scope: added_lines` were previewed across "
+            f"full files ({preview_ids}{suffix}); `veriloop check --fast/--full` only checks newly "
+            "added diff lines for these rules."
+        )
     for w in warnings:
         print(f"WARNING [CONFIG]: {w}")
     for f in findings:
@@ -319,7 +349,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bundle.add_argument(
         "--split-roles",
         action="store_true",
-        help="Write lean per-role JSON slices under .veriloop/reports/bundles/.",
+        help="Write lean per-role JSON slices under <out-dir>/bundles/ (default: .veriloop/reports/bundles/).",
     )
     p_bundle.add_argument(
         "--audit",
@@ -336,8 +366,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bundle.add_argument(
         "--max-shard-chars",
         type=int,
-        default=35000,
-        help="Maximum character budget per audit shard (default: 35000).",
+        default=60000,
+        help="Maximum character budget per audit shard (default: 60000).",
     )
     p_bundle.add_argument(
         "--include-tests",
@@ -357,6 +387,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--bundle",
         default=None,
         help="Optional review-bundle.json path (emits lean aicr-judge.json in prefilter; supplies trusted review_mode in render).",
+    )
+    p_syn.add_argument(
+        "--prefiltered",
+        default=None,
+        help="Optional Stage 2 prefiltered-candidates.json path for Stage 4 completeness verification.",
     )
     p_syn.add_argument(
         "--mode",

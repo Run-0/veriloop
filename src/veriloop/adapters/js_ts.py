@@ -211,37 +211,165 @@ def _expand_alias_entry(alias_key: str, repo_target: str) -> list[tuple[str, lis
     return entries
 
 
-def _parse_tsconfig_file(cfg_path: Path, cfg_dir: str) -> tuple[str | None, list[tuple[str, list[str]]]]:
+def _infer_repo_root(cfg_path: Path, cfg_dir: str) -> Path:
+    parts = [p for p in to_posix(cfg_dir).split("/") if p and p != "."]
+    cur = cfg_path.parent
+    for _ in parts:
+        cur = cur.parent
+    return cur
+
+
+def _resolve_tsconfig_extends(
+    cfg_path: Path,
+    extends_spec: str,
+    repo_root: Path,
+) -> tuple[Path, str] | None:
+    cleaned = to_posix(extends_spec.strip())
+    if not cleaned or cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+        return None
+    if not cleaned.startswith(".") and not cleaned.endswith(".json"):
+        return None
+    candidates: list[Path] = [cfg_path.parent / cleaned]
+    if not cleaned.endswith(".json"):
+        candidates.append(cfg_path.parent / f"{cleaned}.json")
+        candidates.append(cfg_path.parent / cleaned / "tsconfig.json")
+    try:
+        root_resolved = repo_root.resolve()
+    except OSError:
+        return None
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if not resolved.is_file():
+            continue
+        try:
+            rel = resolved.relative_to(root_resolved)
+        except ValueError:
+            continue
+        parent_dir = to_posix(rel.parent)
+        return resolved, ("" if parent_dir == "." else parent_dir)
+    return None
+
+
+def _parse_tsconfig_file_raw(
+    cfg_path: Path,
+    cfg_dir: str,
+    *,
+    repo_root: Path | None = None,
+    _seen: set[Path] | None = None,
+) -> tuple[str | None, list[tuple[str, list[str], list[str]]]]:
+    try:
+        resolved_cfg = cfg_path.resolve()
+    except OSError:
+        return None, []
+    seen = set(_seen) if _seen is not None else set()
+    if resolved_cfg in seen or len(seen) >= 16:
+        return None, []
+    seen.add(resolved_cfg)
+
     try:
         data = json.loads(_strip_jsonc_comments(cfg_path.read_text(encoding="utf-8", errors="replace")))
     except (OSError, ValueError):
         return None, []
     if not isinstance(data, dict):
         return None, []
+
+    effective_root = repo_root if repo_root is not None else _infer_repo_root(cfg_path, cfg_dir)
+
+    # Trace relative `extends` chain (single string or TS 5.0+ array), with cycle protection.
+    inherited_base: str | None = None
+    inherited_entries: dict[str, tuple[list[str], list[str]]] = {}
+    raw_extends = data.get("extends")
+    ext_list: list[str] = []
+    if isinstance(raw_extends, str):
+        ext_list = [raw_extends]
+    elif isinstance(raw_extends, list):
+        ext_list = [item for item in raw_extends if isinstance(item, str)]
+
+    for ext_spec in ext_list:
+        parent_info = _resolve_tsconfig_extends(cfg_path, ext_spec, effective_root)
+        if parent_info is None:
+            continue
+        parent_path, parent_dir = parent_info
+        p_base, p_entries = _parse_tsconfig_file_raw(
+            parent_path, parent_dir, repo_root=effective_root, _seen=seen
+        )
+        if p_base is not None:
+            inherited_base = p_base
+        for pat, p_resolved, p_raw in p_entries:
+            inherited_entries[pat] = (p_resolved, p_raw)
+
     opts = data.get("compilerOptions") or {}
     if not isinstance(opts, dict):
-        return None, []
+        opts = {}
 
     raw_base_url = opts.get("baseUrl")
-    resolved_base: str | None = None
+    own_base: str | None = None
     if isinstance(raw_base_url, str) and raw_base_url.strip():
-        resolved_base = _normalize_repo_rel(cfg_dir, raw_base_url)
+        own_base = _normalize_repo_rel(cfg_dir, raw_base_url)
 
-    path_anchor = resolved_base if resolved_base is not None else cfg_dir
+    resolved_base = own_base if own_base is not None else inherited_base
+
+    # When a child declares `own_base`, re-anchor inherited `paths` against `own_base` first
+    # while keeping parent-anchored targets as fallbacks (deduplicated).
+    if own_base is not None and inherited_entries:
+        reanchored: dict[str, tuple[list[str], list[str]]] = {}
+        for pat, (p_resolved, p_raw) in inherited_entries.items():
+            combined: list[str] = []
+            for raw_t in p_raw:
+                norm_child = _normalize_repo_rel(own_base, raw_t)
+                if norm_child is not None and norm_child not in combined:
+                    combined.append(norm_child)
+            for fallback_t in p_resolved:
+                if fallback_t not in combined:
+                    combined.append(fallback_t)
+            reanchored[pat] = (combined, p_raw)
+        inherited_entries = reanchored
+
     raw_paths = opts.get("paths") or {}
-    aliases: list[tuple[str, list[str]]] = []
+    own_entries: dict[str, tuple[list[str], list[str]]] = {}
     if isinstance(raw_paths, dict):
+        if own_base is not None:
+            anchors = [own_base]
+        elif inherited_base is not None and inherited_base != cfg_dir:
+            anchors = [cfg_dir, inherited_base]
+        else:
+            anchors = [cfg_dir]
         for pat, targets in raw_paths.items():
             if not isinstance(targets, list):
                 continue
+            raw_list = [str(t) for t in targets]
             resolved_targets: list[str] = []
-            for t in targets:
-                norm_t = _normalize_repo_rel(path_anchor, str(t))
-                if norm_t is not None:
-                    resolved_targets.append(norm_t)
+            for t_str in raw_list:
+                for anchor in anchors:
+                    norm_t = _normalize_repo_rel(anchor, t_str)
+                    if norm_t is not None and norm_t not in resolved_targets:
+                        resolved_targets.append(norm_t)
             if resolved_targets:
-                aliases.append((str(pat), resolved_targets))
-    return resolved_base, aliases
+                own_entries[str(pat)] = (resolved_targets, raw_list)
+
+    merged_entries: list[tuple[str, list[str], list[str]]] = [
+        (pat, res_targets, raw_list) for pat, (res_targets, raw_list) in own_entries.items()
+    ]
+    for pat, (res_targets, raw_list) in inherited_entries.items():
+        if pat not in own_entries:
+            merged_entries.append((pat, res_targets, raw_list))
+    return resolved_base, merged_entries
+
+
+def _parse_tsconfig_file(
+    cfg_path: Path,
+    cfg_dir: str,
+    *,
+    repo_root: Path | None = None,
+    _seen: set[Path] | None = None,
+) -> tuple[str | None, list[tuple[str, list[str]]]]:
+    resolved_base, entries = _parse_tsconfig_file_raw(
+        cfg_path, cfg_dir, repo_root=repo_root, _seen=_seen
+    )
+    return resolved_base, [(pat, res_targets) for pat, res_targets, _ in entries]
 
 
 def _extract_balanced_block(text: str, open_idx: int) -> str:
@@ -424,10 +552,14 @@ def _discover_js_configs(
         for ts_name in _TSCONFIG_NAMES:
             if ts_name not in names:
                 continue
-            b_url, ts_aliases = _parse_tsconfig_file(base_dir_path / ts_name, cfg_dir)
+            b_url, ts_aliases = _parse_tsconfig_file(
+                base_dir_path / ts_name, cfg_dir, repo_root=repo_root
+            )
             if b_url is not None and base_url is None:
                 base_url = b_url
-            merged_aliases.extend(ts_aliases)
+            for entry in ts_aliases:
+                if entry not in merged_aliases:
+                    merged_aliases.append(entry)
 
         for vite_name in _VITE_CONFIG_NAMES:
             if vite_name not in names:
@@ -515,7 +647,7 @@ def _resolve_specifier(
     source_file: str,
     specifier: str,
     file_set: set[str],
-    dir_configs: dict[str, tuple[str, list[tuple[str, list[str]]]]],
+    dir_configs: dict[str, tuple[str | None, list[tuple[str, list[str]]]]],
     explicit_aliases: list[tuple[str, list[str]]] | None = None,
 ) -> str | None:
     if specifier.startswith("."):
@@ -553,6 +685,16 @@ def _find_depcruise_binary(repo_root: Path | None = None) -> str | None:
     return shutil.which("depcruise")
 
 
+def _find_nearest_tsconfig(repo_root: Path, rel_file: str, file_set: set[str]) -> str | None:
+    """Return nearest ancestor tsconfig/jsconfig path (repo-relative POSIX) for `rel_file`."""
+    for anc in _ancestor_dirs(rel_file):
+        for cfg_name in _TSCONFIG_NAMES:
+            cand = f"{anc}/{cfg_name}" if anc else cfg_name
+            if cand in file_set or (repo_root / cand).is_file():
+                return cand
+    return None
+
+
 def _try_dependency_cruiser(
     repo_root: Path,
     targets: list[str],
@@ -563,43 +705,94 @@ def _try_dependency_cruiser(
     binary = _find_depcruise_binary(repo_root)
     if not binary:
         return None
-    try:
-        res = subprocess.run(
-            [binary, "--output-type", "json", "--no-config", *targets],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-        )
-        if res.returncode != 0 or not res.stdout.strip():
-            return None
-        payload = json.loads(res.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
+
+    grouped_targets: dict[str | None, list[str]] = {}
+    for tgt in targets:
+        ts_cfg = _find_nearest_tsconfig(repo_root, tgt, file_set)
+        grouped_targets.setdefault(ts_cfg, []).append(tgt)
 
     edges: list[ImportEdge] = []
-    for mod in payload.get("modules", []) or []:
-        src = to_posix(str(mod.get("source", "")))
-        if not src:
-            continue
-        for dep in mod.get("dependencies", []) or []:
-            resolved = to_posix(str(dep.get("resolved", "")))
-            if resolved and resolved in file_set and resolved != src:
-                edges.append(
-                    ImportEdge(
-                        source_file=src,
-                        target_file=resolved,
-                        line=1,
-                        raw_import=str(dep.get("module", resolved)),
-                    )
+    seen_edges: set[tuple[str, str, str]] = set()
+    used_tsconfigs: list[str] = []
+
+    for ts_cfg, group_targets in grouped_targets.items():
+        payload: dict[str, object] | None = None
+        cmd = [binary, "--output-type", "json", "--no-config"]
+        if ts_cfg:
+            cmd.extend(["--ts-config", ts_cfg])
+        cmd.extend(group_targets)
+        try:
+            res = subprocess.run(
+                cmd,
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                parsed = json.loads(res.stdout)
+                if isinstance(parsed, dict):
+                    payload = parsed
+                    if ts_cfg:
+                        used_tsconfigs.append(ts_cfg)
+            elif ts_cfg:
+                # Retry without --ts-config if external tsconfig extends cannot be resolved
+                fallback_cmd = [binary, "--output-type", "json", "--no-config", *group_targets]
+                res2 = subprocess.run(
+                    fallback_cmd,
+                    cwd=repo_root,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
                 )
+                if res2.returncode == 0 and res2.stdout.strip():
+                    parsed2 = json.loads(res2.stdout)
+                    if isinstance(parsed2, dict):
+                        payload = parsed2
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+        if payload is None:
+            return None
+
+        for mod in payload.get("modules", []) or []:
+            if not isinstance(mod, dict):
+                continue
+            src = to_posix(str(mod.get("source", "")))
+            if not src:
+                continue
+            for dep in mod.get("dependencies", []) or []:
+                if not isinstance(dep, dict):
+                    continue
+                resolved = to_posix(str(dep.get("resolved", "")))
+                raw_imp = str(dep.get("module", resolved))
+                if resolved and resolved in file_set and resolved != src:
+                    key = (src, resolved, raw_imp)
+                    if key not in seen_edges:
+                        seen_edges.add(key)
+                        edges.append(
+                            ImportEdge(
+                                source_file=src,
+                                target_file=resolved,
+                                line=1,
+                                raw_import=raw_imp,
+                            )
+                        )
+
+    note = (
+        f"Resolved TS/JS dependency graph via dependency-cruiser (--ts-config: {', '.join(sorted(set(used_tsconfigs)))})."
+        if used_tsconfigs
+        else "Resolved TS/JS dependency graph via dependency-cruiser."
+    )
     return AdapterScanResult(
         adapter_name="js_ts",
         mode="tool",
         edges=edges,
-        notes=["Resolved TS/JS dependency graph via dependency-cruiser."],
+        notes=[note],
     )
 
 
@@ -629,7 +822,7 @@ class JsTsAdapter:
         repo_root: Path,
         targets: list[str],
         file_set: set[str],
-        dir_configs: dict[str, tuple[str, list[tuple[str, list[str]]]]],
+        dir_configs: dict[str, tuple[str | None, list[tuple[str, list[str]]]]],
         explicit_aliases: list[tuple[str, list[str]]],
     ) -> list[ImportEdge]:
         edges: list[ImportEdge] = []

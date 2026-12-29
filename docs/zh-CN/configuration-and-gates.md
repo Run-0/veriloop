@@ -11,13 +11,13 @@
 运行 `veriloop check` 时，5 道门禁按顺序执行。凡是你尚未配置的功能会自动优雅跳过（`SKIPPED`），不会凭空报错卡住构建。
 
 ### Gate 1 — 模块架构边界与循环依赖（`gate-1-architecture`）
-- **拦截什么**：跨层非法引用（支持白名单 `allow_imports_from` 与/或黑名单 `forbid_imports_from`）以及模块间的循环依赖。
+- **拦截什么**：跨层非法引用（支持白名单 `allow_imports_from` 与/或黑名单 `forbid_imports_from`，按最具体模块路径规则匹配）、跨模块循环依赖（`arch:circular-module-dependency`），以及模块内文件级循环引用（`arch:circular-file-dependency`，默认通过 `detect_file_cycles: true` 开启，告警级别由 `file_cycle_level: "WARNING"` 或 `"ERROR"` 控制）。
 - **支持语言（原生兼容 Monorepo）**：
   - **Python**：标准库 `ast` 原生解析（`python_ast`），自动发现任意子目录下的 Python 项目根（`pyproject.toml` / `setup.py` / `setup.cfg` 及其 `src/`）并按项目根隔离索引防同名包冲突
-  - **TypeScript / JavaScript / Vue / Svelte**：优先调用系统 `PATH` 中的 `dependency-cruiser`（`depcruise`）+ 内置 `.vue`/`.svelte` `<script>` 行号保真静态扫描，自动发现全仓 `tsconfig.json` / `tsconfig.app.json` / `jsconfig.json` / `vite.config.*` 按最近祖先目录就近绑定（零执行 JS，另支持可选 `path_aliases` 显式覆写）
+  - **TypeScript / JavaScript / Vue / Svelte**：优先调用系统 `PATH` 中的 `dependency-cruiser`（`depcruise`）+ 内置 `.vue`/`.svelte` `<script>` 行号保真静态扫描，自动发现全仓 `tsconfig.json`（支持 `extends` 继承）/ `tsconfig.app.json` / `jsconfig.json` / `vite.config.*` 按最近祖先目录就近绑定（零执行 JS，另支持可选 `path_aliases` 显式覆写）
   - **Go**：自动发现全仓所有 `go.mod` 目录并逐模块执行原生 `go list -json ./...`（`go_list`）
   - **Java / Kotlin**：去注释静态包与 import 扫描（`java_kotlin`），并附带 ArchUnit JVM 构建测试指引
-- **配置位置**：`.veriloop/arch/architecture.yaml` 中的 `modules:`、`allow_imports_from:`、`forbid_imports_from:`、可选 `path_aliases:` 与 `fast_full_graph_max_source_files:`。在 `lite` 档自动跳过。
+- **配置位置**：`.veriloop/arch/architecture.yaml` 中的 `modules:`、`allow_imports_from:`、`forbid_imports_from:`、`detect_file_cycles:`、`file_cycle_level:`、可选 `path_aliases:` 与 `fast_full_graph_max_source_files:`。在 `lite` 档自动跳过。
 
 ### Gate 2 — 受保护路径、只增不改文件与防偷懒测试（`gate-2-integrity`）
 - **拦截什么**：
@@ -44,9 +44,15 @@
 - **配置位置**：`.veriloop/arch/architecture.yaml` 中的 `contract_groups:`。
 
 ### Gate 5 — 内置模式规则引擎、预设包与可选 Semgrep（`gate-5-rules`）
-- **拦截什么**：跨平台零依赖自定义正则规则（`strip_comments` 与 `strip_strings` 解耦、支持 `multiline` 新增行区间重叠判定与 `veriloop-allow` 行内豁免）、内置预设包 `presets`（`secrets`、`silent-exceptions`，同时支持字符串简写与对象覆写），并在装有 `semgrep` 时叠加 `.veriloop/semgrep/*.yaml`。
+- **拦截什么**：
+  - 跨平台零依赖自定义正则规则：`strip_comments`（对 `.py` 文件同时基于 AST 剔除模块/类/函数 docstring 且不误伤代码字符串字面量）与 `strip_strings` 解耦、支持 `multiline` 新增行区间重叠判定与 `veriloop-allow` 行内豁免。
+  - **纯路径存在性规则（`match_path_only: true`）**：仅按目标路径在第 `1` 行直接命中而无需读取文件内容——适合拦截误提交的 `.env`、`temp/**` 或二进制/超大文件（`>512KB` 与二进制文件同样会被检出；使用 `pattern: "\\A"` 的规则也会自动按纯路径语义处理）。
+  - **内置预设包 `presets`**（`secrets`、`silent-exceptions`，同时支持字符串简写与对象覆写）：
+    - `preset:secrets` 默认设置 `allow_marker: ""`，**禁止**通过行内 `veriloop-allow` 注释静默绕过密钥检测（除非项目在对象覆写中显式配置 `allow_marker`）。
+    - `preset:silent-exceptions` 默认排除常见测试目录（`tests/**`、`**/tests/**`、`**/__tests__/**`、`src/test/**`、`**/src/test/**`），并支持对象覆写追加 `exclude_paths`。
+  - 装有 `semgrep` 时叠加执行 `.veriloop/semgrep/*.yaml`。
 - **规则位置**：`.veriloop/rules/patterns.yaml`、`.veriloop/patterns/*.yaml` 与 `.veriloop/semgrep/*.yaml`（在 Diff/PR 模式下严格按 `SEC-1` 从 `<base>` 分支读取）。
-- **本地只读试跑**：运行 `veriloop rules-check [--paths ...]` 校验工作区规则语法并预览命中效果（绝不写入 `guardrail-latest.json` 或 SARIF）。
+- **本地只读试跑**：运行 `veriloop rules-check [--paths ...]` 校验工作区规则语法并预览命中效果（绝不写入 `guardrail-latest.json` 或 SARIF；当 `scope: added_lines` 规则被放宽为全文件预览时会明确提示）。
 - **默认行为**：两类规则均未配置时自动优雅跳过（若本地工作区存在未合入 `<base>` 的规则文件，摘要会提示 `(+N pending rule file(s) in working tree)`）。
 
 ---
@@ -92,6 +98,9 @@ project:
   name: "my-app"
   tier: "standard"
   stacks: ["python", "typescript"]
+
+detect_file_cycles: true         # 模块内文件循环依赖检测（默认 true）
+file_cycle_level: "WARNING"      # "WARNING"（默认）| "ERROR"
 
 modules:
   - name: "domain"
@@ -142,12 +151,16 @@ contract_groups:
 | `veriloop init` | `veriloop init [--tier lite\|standard\|team] [--with-claude] [--with-hook] [--with-ci]` | 初始化或无损升级 `.veriloop/` 配置（加 `--force` 强制覆盖）。 |
 | `veriloop check` | `veriloop check [--fast\|--full] [--base main] [--test-cmd "pytest -q"] [--test-timeout 600] [--sarif path] [--json path]` | 执行 5 维确定性门禁，输出 `.veriloop/reports/guardrail-latest.json`。 |
 | `veriloop rules-check` | `veriloop rules-check [--paths src/app.py ...]` | 只读校验工作区 `.veriloop/rules/patterns.yaml` 与 `.veriloop/patterns/*.yaml` 并预览命中效果（绝不写报告）。 |
-| `veriloop bundle` | `veriloop bundle [--base main] [--split-roles] [--audit <paths...>] [--spec docs/spec.md] [--incremental] [--out path]` | 打包隔离 Diff 或全量模块 `--audit` 评审包（可选落盘按角色/分片瘦身视图到 `.veriloop/reports/bundles/`）。 |
+| `veriloop bundle` | `veriloop bundle [--base main] [--split-roles] [--audit <paths...>] [--spec docs/spec.md] [--incremental] [--out path]` | 打包隔离 Diff 或全量模块 `--audit` 评审包（可选落盘按角色/分片瘦身视图到 `<out-dir>/bundles/`，默认 `.veriloop/reports/bundles/`）。 |
 | `veriloop review` | `veriloop review --bundle <json> --reviewer-cmd "<cmd>" [--falsifier-cmd "<cmd>"] [--md path] [--sarif path]` | 从 Diff 或 `--audit` 评审包调用外部只读 CLI 执行按角色切片评审与独立反向证伪。 |
 | `veriloop synthesize` | `veriloop synthesize --stage prefilter\|render --inputs <files...> [--bundle path] [--mode diff\|audit] [--md path] [--sarif path]` | 两段式确定性合成器：核验真实文件/行号、去重、豁免过滤并产出瘦身 `aicr-judge.json`，再渲染报告。 |
 | `veriloop pr-comment` | `veriloop pr-comment --pr <num> --report <json> [--base origin/main] [--mode comment\|request-changes] [--dry-run]` | 幂等发布 GitHub PR 行内评论，内置 Diff Hunk 校验防 HTTP 422。 |
 | `veriloop state` | `veriloop state [--show\|--reset\|--record-fix-attempt]` | 查看或重置 `.veriloop/reports/review-state.json` 及自动修复重试计数。 |
-| `veriloop hook` | `veriloop hook session-start\|pre-tool-use` | 供 Antigravity 调用的超快纯标准库（`<100ms`）生命周期钩子处理器。 |
+| `veriloop hook` | `veriloop hook session-start\|pre-tool-use` | 纯标准库生命周期钩子处理器（读取项目 `hard_deny_silent_edit` 与 `append_only_paths`；POSIX/热缓存 `<100ms`）。 |
+
+### Antigravity 生命周期钩子说明（`veriloop hook`）
+- **项目级 `pre-tool-use` 保护**：在严格保持 100% 纯 Python 标准库（零 `PyYAML` 导入）的前提下，`veriloop hook pre-tool-use` 同时校验内置 `SEC-1` 受保护路径以及项目 `.veriloop/arch/architecture.yaml` 中配置的 `protected_paths.hard_deny_silent_edit` 与 `protected_paths.append_only_paths`。命中 `hard_deny_silent_edit` 的任何写入/编辑都会请求人工确认（`decision: "ask"`）；命中 `append_only_paths` 时**仅当目标文件在磁盘上已存在**才触发确认，确保正常新建只增不改文件（如新的数据库迁移）不被打断。
+- **启动耗时与 Windows 冷启动说明**：`veriloop hook session-start` 在 POSIX / 热缓存环境下耗时 `<100ms`；在 **Windows 冷启动** 场景下，受 Windows CPython 与控制台启动器开销影响，实测通常为 **`~150–650ms`**（仍远低于 Antigravity 钩子超时阈值，且异常时优雅放行）。
 
 ### 退出码说明
 - `0`：所有门禁通过（可能包含非阻塞 `WARNING`）。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,6 +70,7 @@ _ALLOWED_RULE_KEYS = frozenset(
         "paths",
         "exclude_paths",
         "pattern",
+        "match_path_only",
         "multiline",
         "dotall",
         "case_insensitive",
@@ -80,13 +82,24 @@ _ALLOWED_RULE_KEYS = frozenset(
         "related_docs",
     }
 )
-_ALLOWED_PRESET_OBJ_KEYS = frozenset({"name", "level", "paths", "exclude_paths", "scope"})
+_ALLOWED_PRESET_OBJ_KEYS = frozenset(
+    {"name", "level", "paths", "exclude_paths", "scope", "allow_marker"}
+)
 
 _SECRETS_DEFAULT_EXCLUDES: tuple[str, ...] = (
     "tests/**",
     "test/**",
     "**/__tests__/**",
     "**/fixtures/**",
+)
+
+_SILENT_EXCEPTIONS_DEFAULT_EXCLUDES: tuple[str, ...] = (
+    "tests/**",
+    "test/**",
+    "**/tests/**",
+    "**/__tests__/**",
+    "src/test/**",
+    "**/src/test/**",
 )
 
 _C_CATCH_GLOBS: tuple[str, ...] = (
@@ -123,6 +136,7 @@ class PatternRule:
     case_insensitive: bool = False
     strip_comments: bool = True
     strip_strings: bool = False
+    match_path_only: bool = False
     allow_marker: str = "veriloop-allow"
     message: str = "Pattern rule matched."
     remediation_hint: str = "Refactor to comply with the configured pattern rule."
@@ -138,6 +152,7 @@ def _build_preset_rules(
     scope_override: str | None = None,
     paths_override: list[str] | None = None,
     extra_excludes: list[str] | None = None,
+    allow_marker_override: str | None = None,
     source_file: str = "",
 ) -> list[PatternRule] | None:
     """Build rules for a built-in preset, applying optional overrides safely."""
@@ -148,30 +163,31 @@ def _build_preset_rules(
         lvl = level_override or "ERROR"
         scp = scope_override or "file"
         excl = list(_SECRETS_DEFAULT_EXCLUDES) + extra_excl
+        marker = "" if allow_marker_override is None else allow_marker_override
         specs = [
             (
                 "preset:secrets:sk-key",
-                r"\bsk-(?:proj|ant|live)-[A-Za-z0-9_-]{20,}\b|\bsk-[A-Za-z0-9]{48}\b",
+                r"\bsk-(?:proj|ant|live|svcacct|admin)-[A-Za-z0-9_-]{20,}\b|\bsk_live_[A-Za-z0-9]{20,}\b|\bsk-[A-Za-z0-9]{20,}\b",
                 "Potential hardcoded API secret key (`sk-...`) detected.",
             ),
             (
                 "preset:secrets:github-token",
-                r"\bgh[pousr]_[A-Za-z0-9]{30,}\b",
+                r"\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b",
                 "Potential hardcoded GitHub access token detected.",
             ),
             (
                 "preset:secrets:aws-access-key",
-                r"\bAKIA[0-9A-Z]{16}\b",
+                r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
                 "Potential hardcoded AWS access key ID detected.",
             ),
             (
                 "preset:secrets:google-api-key",
-                r"\bAIza[0-9A-Za-z_-]{35}\b",
+                r"\bAIza[0-9A-Za-z_-]{30,}\b",
                 "Potential hardcoded Google API key detected.",
             ),
             (
                 "preset:secrets:private-key-pem",
-                r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+                r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----",
                 "Hardcoded private key PEM block detected.",
             ),
         ]
@@ -187,7 +203,7 @@ def _build_preset_rules(
                 dotall=False,
                 strip_comments=False,
                 strip_strings=False,
-                allow_marker="veriloop-allow",
+                allow_marker=marker,
                 message=msg,
                 remediation_hint=(
                     "Remove the hardcoded secret immediately, load it via environment variables "
@@ -202,6 +218,8 @@ def _build_preset_rules(
     if preset_name == "silent-exceptions":
         lvl = level_override or "WARNING"
         scp = scope_override or "added_lines"
+        excl = list(_SILENT_EXCEPTIONS_DEFAULT_EXCLUDES) + extra_excl
+        marker = "veriloop-allow" if allow_marker_override is None else allow_marker_override
         return [
             PatternRule(
                 rule_id="preset:silent-exceptions:empty-catch",
@@ -210,12 +228,12 @@ def _build_preset_rules(
                 scope=scp,
                 paths=list(_C_CATCH_GLOBS),
                 extra_include_paths=list(extra_inc),
-                exclude_paths=list(extra_excl),
+                exclude_paths=list(excl),
                 multiline=True,
                 dotall=False,
                 strip_comments=True,
                 strip_strings=False,
-                allow_marker="veriloop-allow",
+                allow_marker=marker,
                 message="Empty `catch` block silently swallows exceptions.",
                 remediation_hint=(
                     "Log, handle, or rethrow the exception explicitly (or add a `veriloop-allow` "
@@ -231,12 +249,12 @@ def _build_preset_rules(
                 scope=scp,
                 paths=["**/*.py"],
                 extra_include_paths=list(extra_inc),
-                exclude_paths=list(extra_excl),
+                exclude_paths=list(excl),
                 multiline=True,
                 dotall=False,
                 strip_comments=True,
                 strip_strings=False,
-                allow_marker="veriloop-allow",
+                allow_marker=marker,
                 message="Silent `except ...: pass` block swallows exceptions without handling or logging.",
                 remediation_hint=(
                     "Narrow the exception type and log or handle the error explicitly (or annotate "
@@ -252,6 +270,106 @@ def _build_preset_rules(
 
 def _blank_preserving_newlines(segment: str) -> str:
     return "".join("\n" if ch == "\n" else " " for ch in segment)
+
+
+def _utf8_col_to_char_idx(line: str, byte_col: int) -> int:
+    """Convert a Python `ast` UTF-8 byte column offset on a single line to a `str` index."""
+    encoded = line.encode("utf-8")
+    clamped = max(0, min(byte_col, len(encoded)))
+    return len(encoded[:clamped].decode("utf-8", errors="ignore"))
+
+
+_AST_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
+
+
+def _split_ast_lines(text: str) -> list[str]:
+    """Split text strictly on CRLF/CR/LF so line indices stay 100% aligned with `ast.parse`."""
+    if not text:
+        return []
+    lines = _AST_LINE_RE.findall(text)
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _split_line_ending(line: str) -> tuple[str, str]:
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith("\n") or line.endswith("\r"):
+        return line[:-1], line[-1]
+    return line, ""
+
+
+def _strip_python_docstrings(source: str) -> str:
+    """Blank genuine Python docstring spans while preserving exact line numbers and non-docstring strings."""
+    has_bom = source.startswith("\ufeff")
+    body_src = source[1:] if has_bom else source
+    try:
+        tree = ast.parse(body_src)
+    except (SyntaxError, ValueError):
+        return source
+
+    spans: list[tuple[int, int, int, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not node.body:
+                continue
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+                and first.value.lineno is not None
+                and first.value.end_lineno is not None
+                and first.value.col_offset is not None
+                and first.value.end_col_offset is not None
+            ):
+                spans.append(
+                    (
+                        first.value.lineno,
+                        first.value.col_offset,
+                        first.value.end_lineno,
+                        first.value.end_col_offset,
+                    )
+                )
+
+    if not spans:
+        return source
+
+    raw_lines = _split_ast_lines(body_src)
+    orig_bodies: list[str] = []
+    eols: list[str] = []
+    chars_per_line: list[list[str]] = []
+    for ln in raw_lines:
+        body, eol = _split_line_ending(ln)
+        orig_bodies.append(body)
+        eols.append(eol)
+        chars_per_line.append(list(body))
+
+    total_lines = len(raw_lines)
+    for start_ln, start_col, end_ln, end_col in spans:
+        s_idx = start_ln - 1
+        e_idx = end_ln - 1
+        if s_idx < 0 or e_idx >= total_lines or s_idx > e_idx:
+            continue
+        if s_idx == e_idx:
+            c_start = _utf8_col_to_char_idx(orig_bodies[s_idx], start_col)
+            c_end = _utf8_col_to_char_idx(orig_bodies[s_idx], end_col)
+            for c in range(c_start, min(c_end, len(chars_per_line[s_idx]))):
+                chars_per_line[s_idx][c] = " "
+        else:
+            c_start = _utf8_col_to_char_idx(orig_bodies[s_idx], start_col)
+            for c in range(c_start, len(chars_per_line[s_idx])):
+                chars_per_line[s_idx][c] = " "
+            for mid_idx in range(s_idx + 1, e_idx):
+                for c in range(len(chars_per_line[mid_idx])):
+                    chars_per_line[mid_idx][c] = " "
+            c_end = _utf8_col_to_char_idx(orig_bodies[e_idx], end_col)
+            for c in range(0, min(c_end, len(chars_per_line[e_idx]))):
+                chars_per_line[e_idx][c] = " "
+
+    rendered = "".join("".join(chars) + eol for chars, eol in zip(chars_per_line, eols))
+    return ("\ufeff" + rendered) if has_bom else rendered
 
 
 def _preprocess_hash_lang(source: str, *, strip_comments: bool, strip_strings: bool) -> str:
@@ -521,7 +639,8 @@ def preprocess_source_for_pattern(
         return source
     ext = Path(rel_path).suffix.lower()
     if ext in _HASH_COMMENT_EXTS:
-        return _preprocess_hash_lang(source, strip_comments=strip_comments, strip_strings=strip_strings)
+        src = _strip_python_docstrings(source) if (ext == ".py" and strip_comments) else source
+        return _preprocess_hash_lang(src, strip_comments=strip_comments, strip_strings=strip_strings)
     if ext in _C_STYLE_COMMENT_EXTS:
         return _preprocess_c_style(
             source, strip_comments=strip_comments, strip_strings=strip_strings, ext=ext
@@ -688,8 +807,12 @@ def parse_pattern_sources(
                         continue
                     prev_ov = preset_specs[pname][1] if pname in preset_specs else {}
                     merged_ov = dict(prev_ov)
-                    for k in ("level", "scope", "paths", "exclude_paths"):
-                        if k not in entry or entry[k] is None:
+                    for k in ("level", "scope", "paths", "exclude_paths", "allow_marker"):
+                        if k not in entry:
+                            continue
+                        if entry[k] is None:
+                            if k == "allow_marker":
+                                merged_ov[k] = ""
                             continue
                         if k == "exclude_paths" and isinstance(merged_ov.get("exclude_paths"), list) and isinstance(entry[k], list):
                             merged_ov[k] = list(merged_ov["exclude_paths"]) + list(entry[k])
@@ -714,10 +837,13 @@ def parse_pattern_sources(
                     warnings.append(f"{rel}:rules[{idx}]: unknown key '{k}' (ignored).")
 
             rid = str(raw_rule.get("id", "")).strip()
+            match_path_only = bool(raw_rule.get("match_path_only", False))
             pat = raw_rule.get("pattern")
             if not rid:
                 warnings.append(f"{rel}:rules[{idx}]: missing required 'id'; skipped.")
                 continue
+            if match_path_only and (pat is None or pat == ""):
+                pat = r"\A"
             if not isinstance(pat, str) or not pat:
                 warnings.append(f"{rel}:rules[{idx}] ({rid}): missing required string 'pattern'; skipped.")
                 continue
@@ -762,6 +888,7 @@ def parse_pattern_sources(
                 case_insensitive=bool(raw_rule.get("case_insensitive", False)),
                 strip_comments=bool(raw_rule.get("strip_comments", True)),
                 strip_strings=bool(raw_rule.get("strip_strings", False)),
+                match_path_only=match_path_only,
                 allow_marker=allow_marker,
                 message=str(raw_rule.get("message") or f"Matched forbidden pattern `{rid}`.").strip(),
                 remediation_hint=str(
@@ -807,6 +934,10 @@ def parse_pattern_sources(
                 excl_ovr = [str(p) for p in raw_excl_ovr]
             else:
                 warnings.append(f"{src_rel}:preset '{pname}': 'exclude_paths' must be a list; ignored.")
+        allow_marker_ovr: str | None = None
+        if "allow_marker" in overrides:
+            raw_am = overrides["allow_marker"]
+            allow_marker_ovr = "" if raw_am is None else str(raw_am)
 
         built = _build_preset_rules(
             pname,
@@ -814,6 +945,7 @@ def parse_pattern_sources(
             scope_override=scp_ovr,
             paths_override=paths_ovr,
             extra_excludes=excl_ovr,
+            allow_marker_override=allow_marker_ovr,
             source_file=src_rel,
         )
         if built is None:
@@ -852,13 +984,41 @@ def _rule_matches_path(rule: PatternRule, rel_path: str) -> bool:
     return True
 
 
+def _is_standalone_comment_line(line: str) -> bool:
+    """Return True if `line` is a standalone comment line without code on the same line."""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if stripped.startswith(("#", "//", "--")):
+        return True
+    if stripped.startswith("/*"):
+        close_idx = stripped.find("*/", 2)
+        return close_idx == -1 or close_idx == len(stripped) - 2
+    if stripped in ("*/", "*"):
+        return True
+    if stripped.startswith(("* ", "*\t")):
+        close_idx = stripped.find("*/", 1)
+        if close_idx != -1:
+            return close_idx == len(stripped) - 2
+        return not re.search(r"\s(?:#|//)", stripped)
+    if stripped.startswith("<!--"):
+        close_idx = stripped.find("-->", 4)
+        return close_idx == -1 or close_idx == len(stripped) - 3
+    return False
+
+
 def _has_allow_marker(raw_lines: list[str], start_line: int, end_line: int, marker: str) -> bool:
     if not marker:
         return False
-    lo = max(1, start_line - 1)
+    lo = max(1, start_line)
     hi = min(len(raw_lines), end_line)
     for ln in range(lo, hi + 1):
         if marker in raw_lines[ln - 1]:
+            return True
+    prev_ln = start_line - 1
+    if 1 <= prev_ln <= len(raw_lines):
+        prev_text = raw_lines[prev_ln - 1]
+        if marker in prev_text and _is_standalone_comment_line(prev_text):
             return True
     return False
 
@@ -920,7 +1080,8 @@ def evaluate_pattern_rules(
     findings: list[Finding] = []
     for rule in rules:
         compiled = rule.compiled
-        if compiled is None:
+        is_path_only = rule.match_path_only or rule.pattern == r"\A"
+        if compiled is None and not is_path_only:
             continue
         use_added_filter = rule.scope == "added_lines" and explicit_paths is None
         targets = added_scope_targets if use_added_filter else file_scope_targets
@@ -928,6 +1089,37 @@ def evaluate_pattern_rules(
         for rel in targets:
             if not _rule_matches_path(rule, rel):
                 continue
+            if is_path_only:
+                if use_added_filter and rel not in changes_by_path:
+                    continue
+                if not (repo_root / rel).is_file():
+                    continue
+                if not rule.match_path_only and rule.allow_marker:
+                    probe_text = _get_raw(rel)
+                    if probe_text is not None and _has_allow_marker(
+                        _get_raw_lines(rel, probe_text), 1, 1, rule.allow_marker
+                    ):
+                        continue
+                owners = policy.resolve_owners(rel) if policy is not None else []
+                findings.append(
+                    Finding(
+                        gate=gate_name,
+                        rule_id=rule.rule_id,
+                        level=rule.level,
+                        file=rel,
+                        line=1,
+                        message=rule.message,
+                        remediation_hint=rule.remediation_hint,
+                        related_docs=list(rule.related_docs),
+                        escalate_to_signoff=(rule.level == "WARNING"),
+                        owners=owners,
+                    )
+                )
+                continue
+
+            if compiled is None:
+                continue
+
             added_set: set[int] | None = None
             if use_added_filter:
                 df = changes_by_path.get(rel)
@@ -1026,6 +1218,11 @@ def run_pattern_engine(
         all_files=all_files,
         explicit_paths=explicit_paths,
     )
+    scope_relaxed_rule_ids: list[str] = (
+        sorted({r.rule_id for r in rules if r.scope == "added_lines"})
+        if (use_working_tree and explicit_paths is not None and not changes)
+        else []
+    )
     meta: dict[str, Any] = {
         "pattern_rule_files": [rel for rel, _ in sources],
         "pattern_rule_count": len(rules),
@@ -1033,5 +1230,6 @@ def run_pattern_engine(
         "pattern_rule_source": rule_source,
         "pending_working_tree_rule_files": pending_count,
         "overridden_rule_ids": overridden_ids,
+        "scope_relaxed_rule_ids": scope_relaxed_rule_ids,
     }
     return findings, meta, warnings

@@ -91,10 +91,23 @@ def build_pr_review_payload(
         f"{cov.get('invalid_location_count', 0)} invalid-location",
     ]
     if cov.get("policy_modified_in_diff"):
-        body_lines.append(
-            f"- **SEC-1 Alert**: Policy file modified in current diff (`{', '.join(cov['policy_modified_in_diff'])}`); "
-            "review executed against base branch policy."
-        )
+        policy_src = str(cov.get("policy_source") or "")
+        if "first-init" in policy_src or "no-base" in policy_src:
+            body_lines.append(
+                f"- **SEC-1 Notice**: Policy file added/modified in current diff "
+                f"(`{', '.join(cov['policy_modified_in_diff'])}`); base ref has no `.veriloop/` policy yet, "
+                f"so working-tree policy was loaded (`{policy_src}`). Strict base-branch enforcement activates after merge."
+            )
+        elif "working_tree" in policy_src:
+            body_lines.append(
+                f"- **SEC-1 Notice**: Policy file modified in current diff "
+                f"(`{', '.join(cov['policy_modified_in_diff'])}`); policy loaded from working tree (`{policy_src}`)."
+            )
+        else:
+            body_lines.append(
+                f"- **SEC-1 Alert**: Policy file modified in current diff (`{', '.join(cov['policy_modified_in_diff'])}`); "
+                f"review executed against base branch policy (`{policy_src}`)."
+            )
 
     # Collect unique CODEOWNERS mentions across inline & out-of-diff items
     owners: set[str] = set()

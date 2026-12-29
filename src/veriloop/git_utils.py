@@ -133,17 +133,41 @@ def resolve_base_ref(
             "`fetch-depth: 0` on `actions/checkout` in GitHub Actions)."
         )
 
-    candidates: list[str] = []
-    if configured_base:
-        candidates.append(configured_base)
-    for default_ref in ("origin/main", "main", "origin/master", "master"):
-        if default_ref not in candidates:
-            candidates.append(default_ref)
-
     head_sha = get_head_sha(repo_root)
-    for cand in candidates:
-        if ref_exists(repo_root, cand):
-            return cand
+
+    # Group candidates by branch family so a synced configured/default branch (e.g. `main`
+    # synced with `origin/main` or `develop` synced with `origin/develop`) returns its own ref
+    # instead of jumping to an unrelated stale branch or `HEAD~1`.
+    candidate_families: list[list[str]] = []
+    if configured_base and configured_base.strip():
+        cfg = configured_base.strip()
+        cfg_family = [cfg]
+        if cfg.startswith("origin/"):
+            local_name = cfg[len("origin/") :]
+            if local_name:
+                cfg_family.append(local_name)
+        elif not cfg.startswith("refs/"):
+            cfg_family.append(f"origin/{cfg}")
+        candidate_families.append(cfg_family)
+    candidate_families.append(["origin/main", "main"])
+    candidate_families.append(["origin/master", "master"])
+
+    seen: set[str] = set()
+    for family in candidate_families:
+        family_first_existing: str | None = None
+        for cand in family:
+            if cand in seen:
+                continue
+            seen.add(cand)
+            cand_sha = get_ref_sha(repo_root, cand)
+            if cand_sha is None:
+                continue
+            if family_first_existing is None:
+                family_first_existing = cand
+            if head_sha is None or cand_sha != head_sha:
+                return cand
+        if family_first_existing is not None:
+            return family_first_existing
 
     if head_sha and ref_exists(repo_root, "HEAD~1"):
         return "HEAD~1"

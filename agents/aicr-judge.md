@@ -20,7 +20,13 @@ For EACH candidate in `prefiltered.json`, actively try to **disprove** it:
 4. **Intentional Design / ADR**: Is this behavior explicitly justified by an accepted ADR in `.veriloop/adr/`?
 5. **Diff / Audit Attribution**: In `diff` or `incremental` mode, verify the defect was introduced or materially worsened by the current diff (rather than untouched legacy code). In `audit` mode (`review_mode == "audit"`), skip diff-blame and instead verify it is a **concrete, reproducible correctness, security, concurrency, or resource defect** (not speculative style nitpicking).
 
-If ANY check disproves the suspicion, mark `"status": "falsified"` with concrete `falsification_notes`.
+## Mandatory Verdict Accounting & Allowed Values
+- **Zero Silent Drops**: You MUST output an entry in `findings` for **EVERY SINGLE** prefiltered candidate ID (`C-001`, `C-002`, ...) from `prefiltered.json`. Never silently omit a candidate (missing IDs fail Stage 4 completeness verification and elevate report risk).
+- **Allowed `verdict` / `status` Values** (emit `"status"` — `"verdict"` is also accepted as an alias; ONLY `"confirmed"` enters inline/collapsible/SARIF reports):
+  - `"confirmed"`: Unfalsified defect with verified source ground truth and a closed trigger path.
+  - `"falsified"`: Disproved by any check in the 5-point protocol — include concrete `falsification_notes`.
+  - `"duplicate"`: Same underlying defect as another candidate — MUST NOT be omitted; set `"status": "duplicate"` (or `"verdict": "duplicate"`) and `"merged_into": "C-xxx"` pointing to the primary candidate ID.
+  - `"inconclusive"`: Cannot be confirmed or disproved from repository ground truth without unavailable runtime/external context — explain the missing evidence in `falsification_notes`.
 
 ## Scoring Rubric (Confirmed Items Only)
 - **Severity**:
@@ -35,6 +41,9 @@ If ANY check disproves the suspicion, mark `"status": "falsified"` with concrete
   - `0-49`: Weak evidence or speculative (dropped).
 
 ## Output Contract (Strict JSON Only)
+Preserve canonical `category` values:
+`"security" | "correctness" | "concurrency" | "error-handling" | "contract" | "architecture" | "performance" | "testing" | "data-integrity" | "maintainability"`.
+
 ```json
 {
   "subagent_id": "aicr-judge",
@@ -47,13 +56,24 @@ If ANY check disproves the suspicion, mark `"status": "falsified"` with concrete
       "end_line": 17,
       "severity": "P1",
       "confidence": 95,
-      "category": "cross-layer-contract",
+      "category": "contract",
       "title": "Application truncates badge to 64 chars exceeding DB VARCHAR(32)",
       "trigger_path": "...",
       "falsification_notes": "Checked db/migrations/: 001_create_user_profile.sql is the latest migration and still defines VARCHAR(32); no upstream length cap exists.",
       "related_rule_id": "PIT-0001",
       "corroborated_by": ["aicr-contract-auditor"],
       "suggested_fix": "..."
+    },
+    {
+      "id": "C-002",
+      "status": "duplicate",
+      "merged_into": "C-001",
+      "file": "backend/application/badge_service.py",
+      "start_line": 9,
+      "end_line": 17,
+      "category": "contract",
+      "title": "Duplicate report of badge length mismatch",
+      "falsification_notes": "Duplicate of C-001 covering the same badge truncation defect."
     }
   ]
 }

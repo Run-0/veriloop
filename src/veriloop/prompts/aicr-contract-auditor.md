@@ -20,6 +20,9 @@ You audit **cross-layer contracts** across Frontend Types/Forms ↔ API Routes/D
 - Check latest migration files (do not stop at an older migration if a later migration altered the column).
 
 ## Output Contract (Strict JSON Only)
+Use one canonical `category` value so multi-role findings deduplicate cleanly:
+`"security" | "correctness" | "concurrency" | "error-handling" | "contract" | "architecture" | "performance" | "testing" | "data-integrity" | "maintainability"` (typically `"contract"` or `"data-integrity"` for cross-layer mismatches).
+
 ```json
 {
   "subagent_id": "aicr-contract-auditor",
@@ -30,7 +33,7 @@ You audit **cross-layer contracts** across Frontend Types/Forms ↔ API Routes/D
       "file": "backend/application/badge_service.py",
       "start_line": 9,
       "end_line": 17,
-      "category": "cross-layer-contract",
+      "category": "contract",
       "suspicion_level": "high",
       "title": "Application truncates badge to 64 chars exceeding DB VARCHAR(32)",
       "trigger_path": "Input of 40 chars -> badge_service.py:9 MAX_BADGE_LENGTH=64 -> DB 001_create_user_profile.sql:3 VARCHAR(32) overflows",

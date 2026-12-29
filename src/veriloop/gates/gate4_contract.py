@@ -11,9 +11,18 @@ from veriloop.gates.base import Finding, GateResult
 from veriloop.git_utils import DiffFile, list_tracked_and_untracked_files
 
 _CONTRACT_SIGNAL_RE = re.compile(
-    r"(?:VARCHAR\s*\(\d+\)|DECIMAL\s*\(|CHAR\s*\(\d+\)|NOT\s+NULL|ALTER\s+TABLE|CREATE\s+TABLE|"
-    r"\bMAX_[A-Z0-9_]+\b|\bmaxLength\b|\bmax_length\b|@Size\b|\.max\s*\(|\benum\b|"
-    r"\binterface\s+\w+|\btype\s+\w+\s*=|@dataclass|\bBaseModel\b|\bmessage\s+\w+|\[:\s*\w+\])"
+    r'(?:VARCHAR\s*\(\d+\)|DECIMAL\s*\(|CHAR\s*\(\d+\)|NUMERIC\s*\(|'
+    r'NOT\s+NULL|ALTER\s+TABLE|CREATE\s+TABLE|ADD\s+COLUMN|DROP\s+COLUMN|'
+    r'\bMAX_[A-Z0-9_]+\b|\bMIN_[A-Z0-9_]+\b|\bmaxLength\b|\bmax_length\b|\bmin_length\b|'
+    r'@Size\b|@NotNull\b|@NotBlank\b|@NotEmpty\b|@JsonProperty\b|@SerializedName\b|@Column\b|'
+    r'\bColumn\s*\(|\bField\s*\(|\bPydantic\b|\bBaseModel\b|\bTypedDict\b|@dataclass\b|'
+    r'\.max\s*\(|\benum\b|\binterface\s+\w+|\btype\s+\w+\s*=|\bmessage\s+\w+|'
+    r'\brecord\s+[A-Z]\w*\s*\(|\bclass\s+\w*(?:Request|Response|Dto|DTO|Payload|Event|Contract|Schema)\b|'
+    r'json:"[^"]+"|'
+    r'\berror_code\b|\berrorCode\b|\bstatus_code\b|\bstatusCode\b|\bhttp_status\b|\bHttpStatus\b|'
+    r'\bstatus["\']?\s*[:=]|\bis[A-Z]\w*Error\b|\bHTTP_[1-5]\d{2}\b|\.status\s*\(\s*[1-5]\d{2}\s*\)|'
+    r'\bexport\s+(?:async\s+)?(?:const|function|enum|interface|type|class)\s+[A-Za-z_]\w*|'
+    r'\bconst\s+[A-Z][A-Z0-9_]{2,}\s*=)'
 )
 
 
@@ -65,11 +74,27 @@ def run_gate4(
             continue
 
         touched_files = sorted({p for paths in changed_layers.values() for p in paths})
+        touched_set = set(touched_files)
+        unchanged_by_layer: dict[str, list[str]] = {}
+        for pat in watch_globs:
+            if pat in changed_layers or pat not in layer_files:
+                continue
+            candidates = sorted(f for f in layer_files[pat] if f not in touched_set)
+            if candidates:
+                unchanged_by_layer[pat] = candidates
+
+        # Sample unchanged peers round-robin across distinct watch_glob layers so large
+        # layers (e.g., many SQL migrations) cannot crowd out peer code layers.
         unchanged_peers: list[str] = []
-        for pat, files_in_layer in layer_files.items():
-            if pat not in changed_layers:
-                for peer in files_in_layer:
-                    if peer not in touched_files and peer not in unchanged_peers:
+        seen_peers: set[str] = set()
+        layer_lists = list(unchanged_by_layer.values())
+        max_layer_len = max((len(lst) for lst in layer_lists), default=0)
+        for idx in range(max_layer_len):
+            for lst in layer_lists:
+                if idx < len(lst):
+                    peer = lst[idx]
+                    if peer not in seen_peers:
+                        seen_peers.add(peer)
                         unchanged_peers.append(peer)
 
         # Check high-risk schema/length/contract keywords in touched diffs
@@ -77,14 +102,16 @@ def run_gate4(
         for path in touched_files:
             df = changed_by_path[path]
             for _, txt in df.added_lines + df.deleted_lines:
-                m = _CONTRACT_SIGNAL_RE.search(txt)
-                if m and m.group(0) not in signals:
-                    signals.append(m.group(0))
+                for m in _CONTRACT_SIGNAL_RE.finditer(txt):
+                    tok = m.group(0)
+                    if tok not in signals:
+                        signals.append(tok)
 
         pair_record = {
             "group": group_name,
             "changed_files": touched_files,
             "unchanged_peer_files": unchanged_peers[:20],
+            "unchanged_by_layer": {pat: files[:20] for pat, files in unchanged_by_layer.items()},
             "signals": signals[:10],
         }
         contract_pairs.append(pair_record)
@@ -112,8 +139,9 @@ def run_gate4(
                         f"[{peer_preview}].{signal_preview}"
                     ),
                     remediation_hint=(
-                        "Verify matching field names, max lengths, nullability, and enums across peer files "
-                        f"({peer_preview}) and update `.veriloop/rules/cross-layer-contracts.md`, then run `/aicr`."
+                        "Verify matching field names, max lengths, nullability, and enums across the peer "
+                        f"implementation files ({peer_preview}) against `.veriloop/rules/cross-layer-contracts.md` "
+                        "(do not modify `.veriloop/rules/` unless explicitly approved), then run `/aicr`."
                     ),
                     related_docs=[".veriloop/rules/cross-layer-contracts.md", *unchanged_peers[:5]],
                     escalate_to_signoff=True,
