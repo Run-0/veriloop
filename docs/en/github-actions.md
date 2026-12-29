@@ -32,7 +32,7 @@ jobs:
         with:
           fetch-depth: 0 # Required for merge-base diffing & reading policies from the base branch
 
-      - uses: Run-0/veriloop@v0 # Or pin exact version: Run-0/veriloop@v0.2.1
+      - uses: Run-0/veriloop@v0 # Or pin exact version: Run-0/veriloop@v0.2.2
         with:
           mode: full
 ```

@@ -48,7 +48,18 @@ MAX_AUDIT_FILE_CHARS = 24_000
 DEFAULT_AUDIT_MAX_SHARD_FILES = 6
 DEFAULT_AUDIT_MAX_SHARD_CHARS = 60_000
 DEFAULT_CONTRACT_SLICE_MAX_CHARS = 60_000
+MIN_CONTRACT_PAYLOAD_BUDGET = 40_000
 MAX_GLOBAL_FALLBACK_CARDS = 5
+_CONTRACT_RULE_KEYWORDS: tuple[str, ...] = (
+    "contract",
+    "schema",
+    "api",
+    "dto",
+    "proto",
+    "openapi",
+    "interface",
+    "migration",
+)
 
 _LOCK_FILE_NAMES: frozenset[str] = frozenset(
     {
@@ -72,7 +83,7 @@ _NON_CODE_DOC_EXTS: frozenset[str] = frozenset(
 _SQL_SEED_NAME_RE = re.compile(r"(?:seed|fixture|sample|mock|dummy|testdata)", re.IGNORECASE)
 _IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b")
 _CARD_BULLET_RE = re.compile(
-    r"^-\s+\*\*(applies[\s_-]*to|affects|scope|paths|tags)\*\*\s*:\s*(.+)$",
+    r"^-\s+\*\*(applies[\s_-]*to|affects|scope|paths|tags|strict[\s_-]*scope)\*\*\s*:\s*(.+)$",
     re.IGNORECASE,
 )
 _BACKTICK_RE = re.compile(r"`([^`]+)`")
@@ -278,10 +289,19 @@ def _coerce_meta_values(raw: Any) -> list[str]:
     return []
 
 
-def _parse_card_metadata(text: str) -> tuple[list[str], set[str], bool]:
-    """Parse `(scope_globs, tags, is_explicit_global)` from pitfall/ADR frontmatter or bullets."""
+def _coerce_bool_flag(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("true", "yes", "1", "on")
+    return False
+
+
+def _parse_card_metadata(text: str) -> tuple[list[str], set[str], bool, bool]:
+    """Parse `(scope_globs, tags, is_explicit_global, strict_scope)` from pitfall/ADR metadata."""
     raw_globs: list[str] = []
     tags: set[str] = set()
+    strict_scope = False
 
     # 1. YAML frontmatter
     if text.startswith("---\n") or text.startswith("---\r\n"):
@@ -303,6 +323,8 @@ def _parse_card_metadata(text: str) -> tuple[list[str], set[str], bool]:
                 for tkey in ("tags", "pitfall_tags"):
                     for tok in _coerce_meta_values(fm.get(tkey)):
                         tags.add(tok.lower())
+                if _coerce_bool_flag(fm.get("strict_scope")):
+                    strict_scope = True
 
     # 2. Top-of-file Markdown metadata bullets
     for line in text.splitlines()[:40]:
@@ -311,6 +333,10 @@ def _parse_card_metadata(text: str) -> tuple[list[str], set[str], bool]:
             continue
         key = m.group(1).lower().replace("-", "_").replace(" ", "_")
         val = m.group(2).strip()
+        if key == "strict_scope":
+            if _coerce_bool_flag(val.strip("`'\" ")):
+                strict_scope = True
+            continue
         bt = [x.strip() for x in _BACKTICK_RE.findall(val) if x.strip()]
         vals = bt if bt else [p.strip("`'\" ") for p in val.split(",") if p.strip("`'\" ")]
         if key == "tags":
@@ -330,7 +356,7 @@ def _parse_card_metadata(text: str) -> tuple[list[str], set[str], bool]:
         if norm and norm not in seen:
             seen.add(norm)
             scope_globs.append(norm)
-    return scope_globs, tags, is_explicit_global
+    return scope_globs, tags, is_explicit_global, strict_scope
 
 
 def _classify_card_match(
@@ -349,10 +375,13 @@ def _classify_card_match(
             if adr_id and adr_id in stem_upper:
                 return "matched"
 
-    scope_globs, card_tags, is_explicit_global = _parse_card_metadata(text)
+    scope_globs, card_tags, is_explicit_global, strict_scope = _parse_card_metadata(text)
 
     if scope_globs:
         if changed_paths and any(match_any_glob(cp, scope_globs) for cp in changed_paths):
+            return "matched"
+        # Allow explicit card_tags <-> _index.yaml pitfall_tags intersection unless strict_scope is set
+        if not strict_scope and card_tags and matched_tags and (card_tags & matched_tags):
             return "matched"
         return "none"
 
@@ -1078,6 +1107,24 @@ def hydrate_audit_bundle_from_shards(bundle: dict[str, Any], bundle_path: Path) 
     return cloned
 
 
+def _split_contract_rule_files(
+    rule_files: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Keep contract-relevant rule docs inline; move general rule docs to lightweight path refs."""
+    inline_rules: list[dict[str, Any]] = []
+    other_refs: list[str] = []
+    for rf in rule_files:
+        if not isinstance(rf, dict):
+            continue
+        raw_path = to_posix(str(rf.get("path", "")))
+        low_path = raw_path.lower()
+        if any(kw in low_path for kw in _CONTRACT_RULE_KEYWORDS):
+            inline_rules.append(rf)
+        elif raw_path:
+            other_refs.append(raw_path)
+    return inline_rules, other_refs
+
+
 def _shard_contract_auditor_views(
     base_hdr: dict[str, Any],
     role: str,
@@ -1087,9 +1134,13 @@ def _shard_contract_auditor_views(
     peer_files: list[dict[str, Any]],
     scoped_rules: list[dict[str, Any]],
     *,
+    scoped_rule_refs: list[str] | None = None,
     max_chars: int = DEFAULT_CONTRACT_SLICE_MAX_CHARS,
 ) -> list[tuple[str, dict[str, Any]]]:
     """Emit one `aicr-contract-auditor` slice or shard into `aicr-contract-auditor-1..N` when oversized."""
+    def _item_size(obj: Any) -> int:
+        return len(json.dumps(obj, ensure_ascii=False)) + 4
+
     full_view: dict[str, Any] = {
         **base_hdr,
         "role": role,
@@ -1098,8 +1149,30 @@ def _shard_contract_auditor_views(
         "cross_layer_peer_files": peer_files,
         "scoped_context": {"rule_files": scoped_rules},
     }
-    full_size = len(json.dumps(full_view, ensure_ascii=False))
-    if full_size <= max_chars or (len(filtered_files) <= 1 and len(peer_files) <= 1):
+    if scoped_rule_refs:
+        full_view["scoped_rule_refs"] = list(scoped_rule_refs)
+
+    overhead_view: dict[str, Any] = {
+        **base_hdr,
+        "role": role,
+        files_key: [],
+        "contract_pairs": [],
+        "cross_layer_peer_files": [],
+        "scoped_context": {"rule_files": scoped_rules},
+    }
+    if scoped_rule_refs:
+        overhead_view["scoped_rule_refs"] = list(scoped_rule_refs)
+    overhead = len(json.dumps(overhead_view, ensure_ascii=False)) + 256
+    # Guarantee a healthy net payload budget for code + peers even when contract rules are large
+    payload_floor = min(MIN_CONTRACT_PAYLOAD_BUDGET, max(8_000, max_chars))
+    budget = max(payload_floor, max_chars - overhead)
+
+    total_payload_size = (
+        sum(_item_size(x) for x in contract_pairs)
+        + sum(_item_size(f) for f in filtered_files)
+        + sum(_item_size(p) for p in peer_files)
+    )
+    if total_payload_size <= budget or (len(filtered_files) <= 1 and len(peer_files) <= 1):
         return [(role, full_view)]
 
     files_by_path = {
@@ -1112,20 +1185,6 @@ def _shard_contract_auditor_views(
         for p in peer_files
         if isinstance(p, dict) and p.get("path")
     }
-
-    overhead_view = {
-        **base_hdr,
-        "role": role,
-        files_key: [],
-        "contract_pairs": [],
-        "cross_layer_peer_files": [],
-        "scoped_context": {"rule_files": scoped_rules},
-    }
-    overhead = len(json.dumps(overhead_view, ensure_ascii=False)) + 256
-    budget = max(8_000, max_chars - overhead)
-
-    def _item_size(obj: Any) -> int:
-        return len(json.dumps(obj, ensure_ascii=False)) + 4
 
     # Build atomic chunks per contract pair; split large pairs by files/peers if needed
     shard_payloads: list[tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]] = []
@@ -1178,8 +1237,9 @@ def _shard_contract_auditor_views(
         # Single pair exceeds budget: flush previous and split this pair cleanly
         _flush_current()
         pair_meta_sz = _item_size(pair)
+        files_total_sz = sum(_item_size(f) for f in p_files)
         peers_total_sz = sum(_item_size(p) for p in p_peers)
-        # Keep peers in each chunk if peers fit within half the budget; otherwise chunk peers too
+        # Keep peers in each chunk if peers fit within 60% of budget; otherwise keep files if files fit
         if p_files and pair_meta_sz + peers_total_sz <= budget * 0.6:
             chunk_files: list[dict[str, Any]] = []
             chunk_sz = pair_meta_sz + peers_total_sz
@@ -1193,6 +1253,19 @@ def _shard_contract_auditor_views(
                 chunk_sz += fsz
             if chunk_files:
                 shard_payloads.append(([pair], chunk_files, p_peers))
+        elif p_peers and pair_meta_sz + files_total_sz <= budget * 0.6:
+            chunk_peers: list[dict[str, Any]] = []
+            chunk_sz = pair_meta_sz + files_total_sz
+            for p in p_peers:
+                psz = _item_size(p)
+                if chunk_peers and chunk_sz + psz > budget:
+                    shard_payloads.append(([pair], p_files, chunk_peers))
+                    chunk_peers = []
+                    chunk_sz = pair_meta_sz + files_total_sz
+                chunk_peers.append(p)
+                chunk_sz += psz
+            if chunk_peers:
+                shard_payloads.append(([pair], p_files, chunk_peers))
         else:
             # Chunk files and peers jointly within budget
             file_chunks: list[list[dict[str, Any]]] = []
@@ -1241,21 +1314,19 @@ def _shard_contract_auditor_views(
     out: list[tuple[str, dict[str, Any]]] = []
     total = len(shard_payloads)
     for idx, (s_pairs, s_files, s_peers) in enumerate(shard_payloads, start=1):
-        out.append(
-            (
-                f"{role}-{idx}",
-                {
-                    **base_hdr,
-                    "role": role,
-                    "shard_index": idx,
-                    "shard_count": total,
-                    files_key: s_files,
-                    "contract_pairs": s_pairs,
-                    "cross_layer_peer_files": s_peers,
-                    "scoped_context": {"rule_files": scoped_rules},
-                },
-            )
-        )
+        shard_view: dict[str, Any] = {
+            **base_hdr,
+            "role": role,
+            "shard_index": idx,
+            "shard_count": total,
+            files_key: s_files,
+            "contract_pairs": s_pairs,
+            "cross_layer_peer_files": s_peers,
+            "scoped_context": {"rule_files": scoped_rules},
+        }
+        if scoped_rule_refs:
+            shard_view["scoped_rule_refs"] = list(scoped_rule_refs)
+        out.append((f"{role}-{idx}", shard_view))
     return out
 
 
@@ -1399,6 +1470,9 @@ def slice_bundle_for_role(
             else all_items
         )
         scoped = bundle.get("scoped_context") or {}
+        contract_rules, other_rule_refs = _split_contract_rule_files(
+            list(scoped.get("rule_files", []))
+        )
         return _shard_contract_auditor_views(
             base_hdr,
             role,
@@ -1406,7 +1480,8 @@ def slice_bundle_for_role(
             filtered,
             contract_pairs,
             list(bundle.get("cross_layer_peer_files", [])),
-            list(scoped.get("rule_files", [])),
+            contract_rules,
+            scoped_rule_refs=other_rule_refs,
             max_chars=max_contract_chars,
         )
 

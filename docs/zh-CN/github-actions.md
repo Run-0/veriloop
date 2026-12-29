@@ -32,7 +32,7 @@ jobs:
         with:
           fetch-depth: 0 # 必须设为 0，用于精确 merge-base 对比并从基线分支读取规则
 
-      - uses: Run-0/veriloop@v0 # 或锁定精确版本：Run-0/veriloop@v0.2.1
+      - uses: Run-0/veriloop@v0 # 或锁定精确版本：Run-0/veriloop@v0.2.2
         with:
           mode: full
 ```

@@ -142,6 +142,11 @@ def _cmd_synthesize(args: argparse.Namespace) -> int:
             f"(invalid_loc={stats['invalid_location_count']}, deduped={stats['deduped_merged_count']}, "
             f"policy_filtered={stats['policy_filtered_count']})"
         )
+        if stats.get("schema_warning_files"):
+            print(
+                f"WARNING [SCHEMA]: 100% invalid_location drop in "
+                f"{', '.join(stats['schema_warning_files'])} — verify candidate JSON uses `file` and 1-based `start_line`."
+            )
         if payload.get("judge_bundle_path"):
             print(f"Judge bundle: {payload['judge_bundle_path']}")
         if written:
@@ -167,6 +172,11 @@ def _cmd_synthesize(args: argparse.Namespace) -> int:
         f"collapsible={cov['collapsible_count']} | falsified={cov['falsified_count']} | "
         f"policy_filtered={cov['policy_filtered_count']}"
     )
+    if cov.get("schema_warning_files"):
+        print(
+            f"WARNING [SCHEMA]: 100% invalid_location drop in "
+            f"{', '.join(cov['schema_warning_files'])} — verify candidate JSON uses `file` and 1-based `start_line`."
+        )
     return 0
 
 

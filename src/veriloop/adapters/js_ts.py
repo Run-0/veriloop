@@ -26,8 +26,9 @@ _VITE_CONFIG_NAMES: tuple[str, ...] = (
 )
 
 _IMPORT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"""(?:^|[\s;])import\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']"""),
-    re.compile(r"""(?:^|[\s;])export\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)["']([^"']+)["']"""),
+    re.compile(r"""(?:^|[\s;])import\s+["']([^"']+)["']"""),
+    re.compile(r"""(?:^|[\s;])import\s+(?:type\s+)?(?!["'])[^;]*?\s+from\s+["']([^"']+)["']"""),
+    re.compile(r"""(?:^|[\s;])export\s+(?:type\s+)?(?!["'])[^;]*?\s+from\s+["']([^"']+)["']"""),
     re.compile(r"""\brequire\s*\(\s*["']([^"']+)["']\s*\)"""),
     re.compile(r"""\bimport\s*\(\s*["']([^"']+)["']\s*\)"""),
 )

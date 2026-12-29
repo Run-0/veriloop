@@ -22,6 +22,7 @@ For EACH candidate in `prefiltered.json`, actively try to **disprove** it:
 
 ## Mandatory Verdict Accounting & Allowed Values
 - **Zero Silent Drops**: You MUST output an entry in `findings` for **EVERY SINGLE** prefiltered candidate ID (`C-001`, `C-002`, ...) from `prefiltered.json`. Never silently omit a candidate (missing IDs fail Stage 4 completeness verification and elevate report risk).
+- **Merged Alternate Titles (`merged_titles`)**: If a prefiltered candidate includes `merged_titles`, inspect all merged claims against source code; if Stage 2 merged two genuinely distinct defects, verify both and emit an extra finding (e.g. `C-001b`) rather than silently dropping the second defect.
 - **Allowed `verdict` / `status` Values** (emit `"status"` — `"verdict"` is also accepted as an alias; ONLY `"confirmed"` enters inline/collapsible/SARIF reports):
   - `"confirmed"`: Unfalsified defect with verified source ground truth and a closed trigger path.
   - `"falsified"`: Disproved by any check in the 5-point protocol — include concrete `falsification_notes`.

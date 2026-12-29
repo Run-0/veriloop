@@ -103,17 +103,33 @@ def _load_all_inputs_with_errors(
             continue
         for child in files:
             items, err = _extract_items_from_input_safe(child)
+            rel_child = _format_rel_or_posix(child, repo_root)
             if err is not None:
                 malformed.append(
                     {
-                        "path": _format_rel_or_posix(child, repo_root),
+                        "path": rel_child,
                         "role": child.stem,
                         "error": err,
                     }
                 )
             else:
+                for entry in items:
+                    entry["_source_file"] = rel_child
                 collected.extend(items)
     return collected, malformed
+
+
+def _extract_raw_file_path(raw: dict[str, Any]) -> str:
+    """Extract repo-relative file path from candidate JSON, tolerating common schema aliases."""
+    for key in ("file", "file_path", "path"):
+        val = raw.get(key)
+        if val is not None and str(val).strip():
+            return to_posix(str(val).strip())
+    return ""
+
+
+def _strip_internal_meta(raw: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in raw.items() if not k.startswith("_")}
 
 
 def _load_all_inputs(input_paths: list[Path]) -> list[dict[str, Any]]:
@@ -263,8 +279,8 @@ def _file_noise_tokens(rel_file: str) -> set[str]:
     return noise
 
 
-def _extract_code_symbols(item: dict[str, Any], file_noise: set[str]) -> set[str]:
-    text = f"{item.get('title', '')} {item.get('trigger_path', '')}"
+def _extract_title_code_symbols(item: dict[str, Any], file_noise: set[str]) -> set[str]:
+    text = str(item.get("title", ""))
     syms: set[str] = set()
     for tok in _CODE_SYMBOL_RE.findall(text):
         low = tok.lower()
@@ -275,15 +291,6 @@ def _extract_code_symbols(item: dict[str, Any], file_noise: set[str]) -> set[str
         if len(low) >= 4 and low not in _DEDUP_STOPWORDS and low not in file_noise:
             syms.add(low)
     return syms
-
-
-def _extract_context_tokens(item: dict[str, Any], file_noise: set[str]) -> set[str]:
-    text = f"{item.get('title', '')} {item.get('trigger_path', '')}"
-    return {
-        tok
-        for tok in _title_tokens(text)
-        if tok not in _DEDUP_STOPWORDS and tok not in file_noise
-    }
 
 
 def _are_duplicates(a: dict[str, Any], b: dict[str, Any]) -> bool:
@@ -328,18 +335,21 @@ def _are_duplicates(a: dict[str, Any], b: dict[str, Any]) -> bool:
     if iou < 0.55:
         return False
 
-    # Cross-category overlapping spans require both strong IoU and semantic agreement (VL-M1)
-    file_noise = _file_noise_tokens(file_a)
-    shared_syms = _extract_code_symbols(a, file_noise) & _extract_code_symbols(b, file_noise)
-    shared_ctx_toks = _extract_context_tokens(a, file_noise) & _extract_context_tokens(b, file_noise)
-    has_semantic_link = len(shared_syms) >= 1 or len(shared_ctx_toks) >= 2
-
-    # (a) Strong span alignment (IoU >= 0.55) + title Jaccard >= 0.20 or shared code symbol / >=2 context tokens
-    if title_jaccard >= 0.20 or has_semantic_link:
+    # Cross-category overlapping spans require explicit title/rule agreement (avoid over-merging
+    # distinct defects inside the same method that only share an enclosing symbol in trigger_path).
+    shared_rule_ids = bool(set(_collect_rule_ids(a)) & set(_collect_rule_ids(b)))
+    if shared_rule_ids:
         return True
 
-    # (b) Near-identical spans (IoU >= 0.75) + modest title Jaccard >= 0.12
-    if iou >= 0.75 and title_jaccard >= 0.12:
+    if title_jaccard >= 0.25:
+        return True
+
+    file_noise = _file_noise_tokens(file_a)
+    shared_title_syms = _extract_title_code_symbols(a, file_noise) & _extract_title_code_symbols(b, file_noise)
+    if len(shared_title_syms) >= 1 and title_jaccard >= 0.12:
+        return True
+
+    if iou >= 0.75 and title_jaccard >= 0.18:
         return True
 
     return False
@@ -440,6 +450,17 @@ def slice_bundle_for_judge(
     if is_audit:
         scoped_files = _hydrate_scoped_audit_files(scoped_files, bundles_dir)
 
+    contract_cand_files = {
+        to_posix(str(c.get("file", "")))
+        for c in candidates
+        if isinstance(c, dict)
+        and c.get("file")
+        and (
+            "contract" in str(c.get("category", "")).lower()
+            or "aicr-contract-auditor" in _coerce_str_list(c.get("corroborated_by"))
+        )
+    }
+
     rel_pairs: list[dict[str, Any]] = []
     rel_peer_paths: set[str] = set()
     for pair in bundle.get("contract_pairs") or []:
@@ -447,7 +468,7 @@ def slice_bundle_for_judge(
             continue
         pair_changed = {to_posix(str(p)) for p in (pair.get("changed_files") or [])}
         pair_peers = {to_posix(str(p)) for p in (pair.get("unchanged_peer_files") or [])}
-        if (pair_changed & cand_files) or (pair_peers & cand_files):
+        if (pair_changed & contract_cand_files) or (pair_peers & contract_cand_files):
             rel_pairs.append(pair)
             rel_peer_paths.update(pair_peers)
 
@@ -499,15 +520,25 @@ def prefilter_candidates(
     valid_items: list[dict[str, Any]] = []
     invalid_locations: list[dict[str, Any]] = []
     file_lines_cache: dict[str, list[str]] = {}
+    source_total: dict[str, int] = {}
+    source_invalid: dict[str, int] = {}
 
     for raw in raw_items:
-        raw_rel = to_posix(str(raw.get("file", "")).strip())
+        src_file = str(raw.get("_source_file") or "")
+        if src_file:
+            source_total[src_file] = source_total.get(src_file, 0) + 1
+        clean_raw = _strip_internal_meta(raw)
+        raw_rel = _extract_raw_file_path(raw)
         if not raw_rel:
-            invalid_locations.append({"reason": "missing file path", "raw": raw})
+            if src_file:
+                source_invalid[src_file] = source_invalid.get(src_file, 0) + 1
+            invalid_locations.append({"reason": "missing file path", "raw": clean_raw})
             continue
         resolved_pair = _resolve_and_read_file_lines_safe(root, raw_rel)
         if resolved_pair is None:
-            invalid_locations.append({"reason": f"file does not exist: {raw_rel}", "raw": raw})
+            if src_file:
+                source_invalid[src_file] = source_invalid.get(src_file, 0) + 1
+            invalid_locations.append({"reason": f"file does not exist: {raw_rel}", "raw": clean_raw})
             continue
         rel_file, lines = resolved_pair
         file_lines_cache[rel_file] = lines
@@ -515,13 +546,17 @@ def prefilter_candidates(
             start_line = int(raw.get("start_line") or raw.get("line") or 0)
             end_line = int(raw.get("end_line") or start_line)
         except (TypeError, ValueError):
-            invalid_locations.append({"reason": "non-integer line number", "raw": raw})
+            if src_file:
+                source_invalid[src_file] = source_invalid.get(src_file, 0) + 1
+            invalid_locations.append({"reason": "non-integer line number", "raw": clean_raw})
             continue
         if start_line < 1 or start_line > len(lines):
+            if src_file:
+                source_invalid[src_file] = source_invalid.get(src_file, 0) + 1
             invalid_locations.append(
                 {
                     "reason": f"start_line {start_line} out of range 1..{len(lines)} for {rel_file}",
-                    "raw": raw,
+                    "raw": clean_raw,
                 }
             )
             continue
@@ -533,7 +568,7 @@ def prefilter_candidates(
             f"{ln}: {lines[ln - 1]}" for ln in range(ctx_start, ctx_end + 1)
         )
 
-        item = dict(raw)
+        item = dict(clean_raw)
         item["file"] = rel_file
         item["start_line"] = start_line
         item["end_line"] = end_line
@@ -581,6 +616,23 @@ def prefilter_candidates(
                     existing["trigger_path"] = item["trigger_path"]
                 if not str(existing.get("suggested_fix", "")).strip() and str(item.get("suggested_fix", "")).strip():
                     existing["suggested_fix"] = item["suggested_fix"]
+                # Preserve alternate merged title/category so the judge never loses a merged claim
+                primary_title = str(existing.get("title", "")).strip()
+                alt_title = str(item.get("title", "")).strip()
+                if alt_title and alt_title != primary_title:
+                    merged_titles = _coerce_str_list(existing.get("merged_titles"))
+                    if alt_title not in merged_titles:
+                        merged_titles.append(alt_title)
+                    existing["merged_titles"] = merged_titles
+                primary_cat = str(existing.get("category", "")).strip().lower()
+                alt_cat = str(item.get("category", "")).strip().lower()
+                if alt_cat and alt_cat != primary_cat:
+                    merged_cats = _coerce_str_list(existing.get("merged_categories"))
+                    if primary_cat and primary_cat not in merged_cats:
+                        merged_cats.append(primary_cat)
+                    if alt_cat not in merged_cats:
+                        merged_cats.append(alt_cat)
+                    existing["merged_categories"] = merged_cats
                 if new_start != prev_start or new_end != prev_end:
                     lines = file_lines_cache.get(existing["file"])
                     if lines:
@@ -613,6 +665,23 @@ def prefilter_candidates(
         item["candidate_id"] = f"C-{idx:03d}"
         surviving.append(item)
 
+    schema_warnings: list[dict[str, Any]] = []
+    for src_file, total_cnt in sorted(source_total.items()):
+        inv_cnt = source_invalid.get(src_file, 0)
+        if total_cnt > 0 and inv_cnt == total_cnt:
+            schema_warnings.append(
+                {
+                    "path": src_file,
+                    "dropped_count": inv_cnt,
+                    "total_count": total_cnt,
+                    "message": (
+                        f"100% of items ({inv_cnt}/{total_cnt}) dropped as invalid_location; "
+                        "check candidate JSON schema (expected `file` and 1-based `start_line`)."
+                    ),
+                }
+            )
+    schema_warning_paths = [w["path"] for w in schema_warnings]
+
     malformed_paths = [m["path"] for m in malformed_files]
     payload: dict[str, Any] = {
         "version": 1,
@@ -628,8 +697,10 @@ def prefilter_candidates(
             "surviving_candidates": len(surviving),
             "malformed_input_count": len(malformed_files),
             "malformed_input_files": malformed_paths,
+            "schema_warning_files": schema_warning_paths,
         },
         "malformed_inputs": malformed_files,
+        "schema_warnings": schema_warnings,
         "filtered_by_policy": filtered_by_policy,
         "invalid_locations": invalid_locations,
         "candidates": surviving,
@@ -738,6 +809,11 @@ def _render_markdown(report: dict[str, Any], repo_root: Path) -> str:
         lines.append(
             f"- **Malformed Input Files (Skipped)**: "
             f"`{', '.join(cov['malformed_input_files'])}`"
+        )
+    if cov.get("schema_warning_files"):
+        lines.append(
+            f"- **Schema Drift Warning (100% Invalid Locations)**: "
+            f"`{', '.join(cov['schema_warning_files'])}` — verify candidate JSON uses `file` and 1-based `start_line`."
         )
     if cov.get("missing_candidate_ids"):
         pref_total = cov.get("prefiltered_count")
@@ -947,7 +1023,7 @@ def render_report(
                 if val:
                     seen_ids.add(val)
         missing_candidate_ids = [cid for cid in expected_ids if cid not in seen_ids]
-        # Carry forward any malformed Stage 1 candidate files recorded during prefilter
+        # Carry forward any malformed Stage 1 candidate files and schema warnings from prefilter
         seen_malformed = {m["path"] for m in malformed_files}
         for prev_m in prefiltered_payload.get("malformed_inputs") or []:
             if isinstance(prev_m, dict) and prev_m.get("path") and prev_m["path"] not in seen_malformed:
@@ -959,6 +1035,14 @@ def render_report(
                     }
                 )
                 seen_malformed.add(str(prev_m["path"]))
+
+    schema_warning_files: list[str] = []
+    if prefiltered_payload is not None:
+        for prev_sw in prefiltered_payload.get("schema_warnings") or []:
+            if isinstance(prev_sw, dict) and prev_sw.get("path"):
+                sw_path = str(prev_sw["path"])
+                if sw_path not in schema_warning_files:
+                    schema_warning_files.append(sw_path)
 
     effective_failed_roles: dict[str, str] = dict(failed_roles or {})
     for mf in malformed_files:
@@ -976,8 +1060,11 @@ def render_report(
     policy_filtered_count = 0
     invalid_location_count = 0
     dropped_low_conf_count = 0
+    render_source_total: dict[str, int] = {}
+    render_source_invalid: dict[str, int] = {}
 
     for raw in raw_items:
+        src_file = str(raw.get("_source_file") or "")
         # VL-H7: Strict allowlist — ONLY explicit `"confirmed"` enters the confirmed/SARIF/state flow
         raw_verdict = raw.get("status") if raw.get("status") is not None else raw.get("verdict")
         verdict = str(raw_verdict or "").lower().strip()
@@ -991,9 +1078,13 @@ def render_report(
             inconclusive_count += 1
             continue
 
-        raw_rel = to_posix(str(raw.get("file", "")).strip())
+        if src_file:
+            render_source_total[src_file] = render_source_total.get(src_file, 0) + 1
+        raw_rel = _extract_raw_file_path(raw)
         resolved_pair = _resolve_and_read_file_lines_safe(root, raw_rel) if raw_rel else None
         if not raw_rel or resolved_pair is None:
+            if src_file:
+                render_source_invalid[src_file] = render_source_invalid.get(src_file, 0) + 1
             invalid_location_count += 1
             continue
         rel_file, lines = resolved_pair
@@ -1001,9 +1092,13 @@ def render_report(
             start_line = int(raw.get("start_line") or raw.get("line") or 0)
             end_line = int(raw.get("end_line") or start_line)
         except (TypeError, ValueError):
+            if src_file:
+                render_source_invalid[src_file] = render_source_invalid.get(src_file, 0) + 1
             invalid_location_count += 1
             continue
         if start_line < 1 or start_line > len(lines):
+            if src_file:
+                render_source_invalid[src_file] = render_source_invalid.get(src_file, 0) + 1
             invalid_location_count += 1
             continue
         end_line = max(start_line, min(end_line, len(lines)))
@@ -1063,10 +1158,15 @@ def render_report(
         if not item["id"]:
             item["id"] = f"F-{idx:03d}"
 
+    for src_file, total_cnt in sorted(render_source_total.items()):
+        if total_cnt > 0 and render_source_invalid.get(src_file, 0) == total_cnt:
+            if src_file not in schema_warning_files:
+                schema_warning_files.append(src_file)
+
     has_p0_p1 = any(item["severity"] in ("P0", "P1") for item in inline_candidates)
     if has_p0_p1 or policy.policy_modified_in_diff:
         risk_level = "HIGH"
-    elif inline_candidates or collapsible or effective_failed_roles or missing_candidate_ids:
+    elif inline_candidates or collapsible or effective_failed_roles or missing_candidate_ids or schema_warning_files:
         risk_level = "MEDIUM"
     else:
         risk_level = "LOW"
@@ -1079,7 +1179,13 @@ def render_report(
     working_tree_dirty = bool(dirty_paths & reviewed_paths) if reviewed_paths else bool(dirty_paths)
 
     newly_resolved: list[dict[str, Any]] = []
-    if update_state and not is_audit and not effective_failed_roles and not missing_candidate_ids:
+    if (
+        update_state
+        and not is_audit
+        and not effective_failed_roles
+        and not missing_candidate_ids
+        and not schema_warning_files
+    ):
         _, newly_resolved = reconcile_open_findings(
             root,
             inline_candidates,
@@ -1115,6 +1221,7 @@ def render_report(
         "invalid_location_count": invalid_location_count,
         "dropped_low_confidence_count": dropped_low_conf_count,
         "malformed_input_files": [m["path"] for m in malformed_files],
+        "schema_warning_files": schema_warning_files,
         "prefiltered_count": prefiltered_count,
         "missing_candidate_ids": missing_candidate_ids,
         "failed_roles": effective_failed_roles,

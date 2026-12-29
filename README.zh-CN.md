@@ -57,7 +57,7 @@ jobs:
         with:
           fetch-depth: 0 # 必须设为 0，用于与 PR 目标分支做精确比对
 
-      - uses: Run-0/veriloop@v0 # 或锁定精确版本：Run-0/veriloop@v0.2.1
+      - uses: Run-0/veriloop@v0 # 或锁定精确版本：Run-0/veriloop@v0.2.2
         with:
           mode: full
 ```

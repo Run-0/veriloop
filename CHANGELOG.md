@@ -2,6 +2,17 @@
 
 All notable changes to `veriloop` are documented in this file.
 
+## [0.2.2] - 2026-12-29
+
+### Fixed
+- **JS/TS Side-Effect ESM Imports (`adapters/js_ts.py`)**: Split side-effect imports (`import './mod.mjs'`) from `from`-based imports and prevented `import`/`export ... from` regexes from spanning across semicolons or quote-started side-effect imports (including ASI/no-semicolon files), ensuring Gate 1 catches file-level cycles initiated by side-effect imports.
+- **Contract Auditor Sharding & Judge Peer Scoping (`review/bundler.py`, `review/synthesizer.py`)**:
+  - `aicr-contract-auditor` slices now inline only contract-relevant rule docs (moving general engineering guides to lightweight `scoped_rule_refs`), enforce a `>= 40KB` net payload budget floor, and symmetrically chunk peers when a small set of changed files faces many peers — eliminating micro-shard fragmentation.
+  - `slice_bundle_for_judge()` now embeds `contract_pairs` and `cross_layer_peer_files` into `aicr-judge.json` only for candidates with contract category or `aicr-contract-auditor` corroboration, drastically shrinking judge bundle size.
+- **Complementary Pitfall/ADR Routing (`review/bundler.py`)**: `_classify_card_match()` now treats `applies_to` and explicit frontmatter `tags` (matched against `_index.yaml` `pitfall_tags`, without loose prose matching) as complementary OR criteria, while supporting explicit `strict_scope: true` opt-out for path-locked cards.
+- **Cross-Category Deduplication Precision & Title Preservation (`review/synthesizer.py`, `agents/aicr-judge.md`)**: Tightened cross-category overlap merging so distinct defects inside the same method sharing an enclosing symbol in `trigger_path` are no longer over-merged when titles diverge; all merged candidates now preserve alternate titles (`merged_titles`) and categories (`merged_categories`) for judge inspection.
+- **Candidate Schema Alias Tolerance & Drift Warnings (`review/synthesizer.py`, `cli.py`)**: Accepted `"file_path"` and `"path"` as fallback aliases for `"file"`, and added explicit `schema_warning_files` / `WARNING [SCHEMA]` alerts (elevating risk `>= MEDIUM` and protecting `review-state.json`) whenever 100% of items in an input file are dropped as invalid locations.
+
 ## [0.2.1] - 2026-12-29
 
 ### Added
