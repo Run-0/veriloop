@@ -337,12 +337,12 @@ scope_guard:
 def test_b4_match_glob_brace_alternation() -> None:
     from veriloop.config import match_glob
 
-    assert match_glob("frontend/src/App.vue", "frontend/src/**/*.{vue,js,ts}")
-    assert match_glob("frontend/src/composables/useVideo.js", "frontend/src/**/*.{vue,js,ts}")
-    assert not match_glob("frontend/src/styles/app.css", "frontend/src/**/*.{vue,js,ts}")
+    assert match_glob("web/src/App.vue", "web/src/**/*.{vue,js,ts}")
+    assert match_glob("web/src/composables/useMedia.js", "web/src/**/*.{vue,js,ts}")
+    assert not match_glob("web/src/styles/app.css", "web/src/**/*.{vue,js,ts}")
 
-    assert match_glob("render-worker-node/server.mjs", "render-worker-node/*.{mjs,js,ts}")
-    assert not match_glob("render-worker-node/core/runner.mjs", "render-worker-node/*.{mjs,js,ts}")
+    assert match_glob("worker/server.mjs", "worker/*.{mjs,js,ts}")
+    assert not match_glob("worker/core/runner.mjs", "worker/*.{mjs,js,ts}")
 
     # Nested brace groups
     assert match_glob("apps/web/src/a.tsx", "{apps/{web,admin}/src/**,lib/*.{ts,tsx}}")

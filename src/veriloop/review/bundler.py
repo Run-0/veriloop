@@ -204,7 +204,17 @@ def _serialize_diff_files(changes: list[DiffFile]) -> tuple[list[dict[str, Any]]
     per_file_cap = MAX_DIFF_CHARS_PER_FILE
     if total_chars > MAX_TOTAL_DIFF_CHARS and prelim:
         total_truncated = True
-        per_file_cap = max(1500, MAX_TOTAL_DIFF_CHARS // len(prelim))
+        remaining_budget = MAX_TOTAL_DIFF_CHARS
+        remaining_count = len(prelim)
+        per_file_cap = MAX_TOTAL_DIFF_CHARS // remaining_count
+        for length in sorted(len(clipped) for _, clipped, _ in prelim):
+            fair = remaining_budget // remaining_count
+            if length <= fair:
+                remaining_budget -= length
+                remaining_count -= 1
+            else:
+                per_file_cap = fair
+                break
 
     items: list[dict[str, Any]] = []
     for df, clipped, trunc in prelim:
@@ -424,6 +434,26 @@ def slice_bundle_for_role(
 
     if role == "aicr-rule-auditor":
         files_key = "audit_files" if is_audit else "changed_files"
+        if is_audit:
+            audit_shards = list(bundle.get("audit_shards") or [])
+            if len(audit_shards) > 1:
+                out_rule: list[tuple[str, dict[str, Any]]] = []
+                for idx, sh in enumerate(audit_shards, start=1):
+                    out_rule.append(
+                        (
+                            f"{role}-{idx}",
+                            {
+                                **base_hdr,
+                                "role": role,
+                                "shard_index": idx,
+                                "shard_count": len(audit_shards),
+                                "audit_files": sh.get("files", []),
+                                "scoped_context": sh.get("scoped_context", bundle.get("scoped_context", {})),
+                                "guardrail_summary": bundle.get("guardrail_summary"),
+                            },
+                        )
+                    )
+                return out_rule
         view = {
             **base_hdr,
             "role": role,
@@ -435,6 +465,25 @@ def slice_bundle_for_role(
 
     if role == "aicr-spec-auditor":
         files_key = "audit_files" if is_audit else "changed_files"
+        if is_audit:
+            audit_shards = list(bundle.get("audit_shards") or [])
+            if len(audit_shards) > 1:
+                out_spec: list[tuple[str, dict[str, Any]]] = []
+                for idx, sh in enumerate(audit_shards, start=1):
+                    out_spec.append(
+                        (
+                            f"{role}-{idx}",
+                            {
+                                **base_hdr,
+                                "role": role,
+                                "shard_index": idx,
+                                "shard_count": len(audit_shards),
+                                "spec": bundle.get("spec", {}),
+                                "audit_files": sh.get("files", []),
+                            },
+                        )
+                    )
+                return out_spec
         view = {
             **base_hdr,
             "role": role,
@@ -825,7 +874,7 @@ def build_audit_bundle(
 
     bundles_dir = root / REPORTS_DIR_REL / "bundles"
     bundles_dir.mkdir(parents=True, exist_ok=True)
-    for stale in bundles_dir.glob("audit-shard-*.json"):
+    for stale in list(bundles_dir.glob("aicr-*.json")) + list(bundles_dir.glob("audit-shard-*.json")):
         stale.unlink(missing_ok=True)
 
     shard_paths_written: list[Path] = []

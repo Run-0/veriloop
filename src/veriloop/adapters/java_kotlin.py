@@ -31,11 +31,12 @@ def _strip_jvm_comments_preserving_lines(source: str) -> str:
         nxt = source[i + 1] if i + 1 < n else ""
         if in_triple:
             if source[i : i + 3] == '"""':
-                out.append('"""')
-                i += 3
+                while i < n and source[i] == '"':
+                    out.append(" ")
+                    i += 1
                 in_triple = False
                 continue
-            out.append(ch)
+            out.append("\n" if ch == "\n" else " ")
             i += 1
         elif in_double:
             out.append(ch)
@@ -70,7 +71,7 @@ def _strip_jvm_comments_preserving_lines(source: str) -> str:
                     i += 1
             elif source[i : i + 3] == '"""':
                 in_triple = True
-                out.append('"""')
+                out.append("   ")
                 i += 3
             else:
                 if ch == '"':
@@ -139,7 +140,11 @@ class JavaKotlinAdapter:
                 if imp.endswith(".*"):
                     pkg_name = imp[:-2]
                     seen_dirs: set[str] = set()
-                    for target_file in pkg_to_files.get(pkg_name, []):
+                    targets = list(pkg_to_files.get(pkg_name, []))
+                    static_cls_target = fqn_to_file.get(pkg_name)
+                    if static_cls_target and static_cls_target not in targets:
+                        targets.append(static_cls_target)
+                    for target_file in targets:
                         if target_file == rel:
                             continue
                         tdir = posixpath.dirname(target_file)

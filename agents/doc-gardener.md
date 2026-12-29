@@ -19,7 +19,7 @@ Never silently edit `.veriloop/` files. Return a structured audit report and con
 3. **Rule Conflicts**:
    - Cross-check `AGENTS.md`, `.veriloop/rules/`, `.veriloop/adr/`, and `.veriloop/pitfalls/` for contradictory instructions.
 4. **Promotion Candidates (`4 -> 3`)**:
-   - Flag any active `PIT-*.md` with `recurrence_count >= 2` (or mechanically enforceable AST/import pattern) for promotion to `.veriloop/semgrep/` or `architecture.yaml`.
+   - Flag any active `PIT-*.md` with `recurrence_count >= 2` (or mechanically enforceable import/regex pattern) for promotion to `.veriloop/rules/patterns.yaml` / `.veriloop/patterns/*.yaml` or `architecture.yaml` (or `.veriloop/semgrep/` for deep AST/dataflow rules).
 5. **Expired Dismissals**:
    - Flag entries in `.veriloop/dismissed.md` whose `Expires` date is in the past or whose target file no longer exists.
 

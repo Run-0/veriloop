@@ -50,7 +50,9 @@ class RunContext:
             if collect_diff
             else []
         )
-        changed_paths = frozenset(c.path for c in changes)
+        changed_paths = frozenset(
+            p for c in changes for p in (c.path, c.old_path) if p
+        )
         policy = load_policy(root, base_ref=resolved_base, changed_paths=set(changed_paths))
         return cls(
             repo_root=root,

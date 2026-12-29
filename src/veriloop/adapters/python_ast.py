@@ -85,15 +85,10 @@ def _module_prefix_for_file(rel_path: str, root_dir: str = "") -> list[str]:
     return parts[:-1]
 
 
-def _resolve_dotted(dotted: str, module_index: dict[str, str]) -> str | None:
-    """Resolve a dotted import path to the most specific matching repo file."""
-    parts = [p for p in dotted.split(".") if p]
-    while parts:
-        candidate = ".".join(parts)
-        if candidate in module_index:
-            return module_index[candidate]
-        parts.pop()
-    return None
+def _resolve_exact(dotted: str, module_index: dict[str, str]) -> str | None:
+    """Resolve an exact dotted module path to its matching repo file."""
+    cleaned = ".".join(p for p in dotted.split(".") if p)
+    return module_index.get(cleaned) if cleaned else None
 
 
 def _resolve_in_scope(
@@ -103,11 +98,11 @@ def _resolve_in_scope(
     *,
     allow_repo_fallback: bool,
 ) -> str | None:
-    found = _resolve_dotted(dotted, local_index)
+    found = _resolve_exact(dotted, local_index)
     if found:
         return found
     if allow_repo_fallback and local_index is not repo_index:
-        return _resolve_dotted(dotted, repo_index)
+        return _resolve_exact(dotted, repo_index)
     return None
 
 
@@ -136,7 +131,14 @@ class PythonAstAdapter:
         }
         repo_index = root_indices[""]
         edges: list[ImportEdge] = []
+        seen_edges: set[tuple[str, str, int]] = set()
         notes: list[str] = []
+
+        def _add_edge(src: str, dst: str, ln: int, raw_imp: str) -> None:
+            key = (src, dst, ln)
+            if key not in seen_edges:
+                seen_edges.add(key)
+                edges.append(ImportEdge(source_file=src, target_file=dst, line=ln, raw_import=raw_imp))
 
         for rel in py_targets:
             full = repo_root / rel
@@ -160,14 +162,7 @@ class PythonAstAdapter:
                             alias.name, local_index, repo_index, allow_repo_fallback=True
                         )
                         if resolved and resolved != rel:
-                            edges.append(
-                                ImportEdge(
-                                    source_file=rel,
-                                    target_file=resolved,
-                                    line=getattr(node, "lineno", 1),
-                                    raw_import=f"import {alias.name}",
-                                )
-                            )
+                            _add_edge(rel, resolved, getattr(node, "lineno", 1), f"import {alias.name}")
                 elif isinstance(node, ast.ImportFrom):
                     level = node.level or 0
                     allow_fallback = level == 0
@@ -184,37 +179,36 @@ class PythonAstAdapter:
                         base_parts = node.module.split(".") if node.module else []
 
                     mod_dotted = ".".join(base_parts)
-                    # Try resolving `from pkg import submod` first, then `from pkg.mod import symbol`
-                    matched_any = False
+                    # Try exact submodule match `from pkg import submod` per alias;
+                    # if any alias is a symbol (not a submodule), fall back once to `mod_dotted`.
+                    need_mod_fallback = False
                     for alias in node.names:
                         if alias.name == "*":
+                            need_mod_fallback = True
                             continue
                         sub_dotted = f"{mod_dotted}.{alias.name}" if mod_dotted else alias.name
                         resolved = _resolve_in_scope(
                             sub_dotted, local_index, repo_index, allow_repo_fallback=allow_fallback
                         )
                         if resolved and resolved != rel:
-                            matched_any = True
-                            edges.append(
-                                ImportEdge(
-                                    source_file=rel,
-                                    target_file=resolved,
-                                    line=getattr(node, "lineno", 1),
-                                    raw_import=f"from {'.' * level}{node.module or ''} import {alias.name}",
-                                )
+                            _add_edge(
+                                rel,
+                                resolved,
+                                getattr(node, "lineno", 1),
+                                f"from {'.' * level}{node.module or ''} import {alias.name}",
                             )
-                    if not matched_any and mod_dotted:
+                        else:
+                            need_mod_fallback = True
+                    if need_mod_fallback and mod_dotted:
                         resolved = _resolve_in_scope(
                             mod_dotted, local_index, repo_index, allow_repo_fallback=allow_fallback
                         )
                         if resolved and resolved != rel:
-                            edges.append(
-                                ImportEdge(
-                                    source_file=rel,
-                                    target_file=resolved,
-                                    line=getattr(node, "lineno", 1),
-                                    raw_import=f"from {'.' * level}{node.module or ''} import ...",
-                                )
+                            _add_edge(
+                                rel,
+                                resolved,
+                                getattr(node, "lineno", 1),
+                                f"from {'.' * level}{node.module or ''} import ...",
                             )
 
         return AdapterScanResult(adapter_name=self.name, mode="ast", edges=edges, notes=notes)

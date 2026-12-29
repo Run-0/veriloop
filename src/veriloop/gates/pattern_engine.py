@@ -303,27 +303,120 @@ def _preprocess_hash_lang(source: str, *, strip_comments: bool, strip_strings: b
     return "".join(out)
 
 
-def _preprocess_c_style(source: str, *, strip_comments: bool, strip_strings: bool) -> str:
+_JS_LIKE_EXTS: frozenset[str] = frozenset(
+    {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte"}
+)
+_REGEX_PREV_KEYWORDS: frozenset[str] = frozenset(
+    {"return", "case", "throw", "in", "of", "typeof", "void", "delete", "await", "yield", "else", "do", "new"}
+)
+_MARKUP_TOKEN_RE = re.compile(
+    r"(<!--[\s\S]*?-->)|(<(script|style)\b[^>]*>)([\s\S]*?)(</\3>)",
+    re.IGNORECASE,
+)
+
+
+def _can_start_js_regex(prev_token: str) -> bool:
+    if not prev_token:
+        return True
+    if prev_token in _REGEX_PREV_KEYWORDS:
+        return True
+    return prev_token[-1] in "([,{;:!&|?=+-*~%^<>}"
+
+
+def _scan_c_style_segment(
+    source: str,
+    start: int,
+    *,
+    strip_comments: bool,
+    strip_strings: bool,
+    ext: str,
+    stop_on_rbrace: bool = False,
+) -> tuple[str, int]:
     out: list[str] = []
-    i = 0
+    i = start
     n = len(source)
+    is_go = ext == ".go"
+    is_js = ext in _JS_LIKE_EXTS
+    brace_depth = 0
+    last_token = ""
+
     while i < n:
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
+
+        if stop_on_rbrace:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                if brace_depth == 0:
+                    return "".join(out), i
+                brace_depth -= 1
+
         if source[i : i + 3] == '"""':
-            start = i
+            seg_start = i
             i += 3
             while i < n:
                 if source[i : i + 3] == '"""':
-                    i += 3
+                    while i < n and source[i] == '"':
+                        i += 1
                     break
                 i += 1
-            seg = source[start:i]
+            seg = source[seg_start:i]
             out.append(_blank_preserving_newlines(seg) if strip_strings else seg)
+            last_token = '"'
             continue
-        if ch in ('"', "'", "`"):
+
+        if ch == "`":
+            if is_go:
+                seg_start = i
+                i += 1
+                while i < n:
+                    if source[i] == "`":
+                        i += 1
+                        break
+                    i += 1
+                seg = source[seg_start:i]
+                out.append(_blank_preserving_newlines(seg) if strip_strings else seg)
+                last_token = "`"
+                continue
+            # JS/TS template literal supporting `${expr}` and nested backticks
+            out.append(" " if strip_strings else "`")
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    esc = source[i : i + 2]
+                    out.append(_blank_preserving_newlines(esc) if strip_strings else esc)
+                    i += 2
+                    continue
+                if source[i] == "`":
+                    out.append(" " if strip_strings else "`")
+                    i += 1
+                    break
+                if source[i : i + 2] == "${":
+                    out.append("${")
+                    i += 2
+                    expr_str, i = _scan_c_style_segment(
+                        source,
+                        i,
+                        strip_comments=strip_comments,
+                        strip_strings=strip_strings,
+                        ext=ext,
+                        stop_on_rbrace=True,
+                    )
+                    out.append(expr_str)
+                    if i < n and source[i] == "}":
+                        out.append("}")
+                        i += 1
+                    continue
+                c2 = source[i]
+                out.append(("\n" if c2 == "\n" else " ") if strip_strings else c2)
+                i += 1
+            last_token = "`"
+            continue
+
+        if ch in ('"', "'"):
             quote = ch
-            start = i
+            seg_start = i
             i += 1
             while i < n:
                 if source[i] == "\\" and i + 1 < n:
@@ -332,30 +425,88 @@ def _preprocess_c_style(source: str, *, strip_comments: bool, strip_strings: boo
                 if source[i] == quote:
                     i += 1
                     break
-                if quote != "`" and source[i] == "\n":
+                if source[i] == "\n":
                     break
                 i += 1
-            seg = source[start:i]
+            seg = source[seg_start:i]
             out.append(_blank_preserving_newlines(seg) if strip_strings else seg)
+            last_token = quote
             continue
+
         if strip_comments and ch == "/" and nxt == "/":
             while i < n and source[i] != "\n":
                 out.append(" ")
                 i += 1
             continue
         if strip_comments and ch == "/" and nxt == "*":
-            start = i
+            seg_start = i
             i += 2
             while i < n:
                 if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
                     i += 2
                     break
                 i += 1
-            out.append(_blank_preserving_newlines(source[start:i]))
+            out.append(_blank_preserving_newlines(source[seg_start:i]))
             continue
+
+        if is_js and ch == "/" and nxt not in ("/", "*") and _can_start_js_regex(last_token):
+            j = i + 1
+            in_class = False
+            closed = False
+            while j < n and source[j] != "\n":
+                rc = source[j]
+                if rc == "\\" and j + 1 < n and source[j + 1] != "\n":
+                    j += 2
+                    continue
+                if rc == "[":
+                    in_class = True
+                elif rc == "]":
+                    in_class = False
+                elif rc == "/" and not in_class:
+                    j += 1
+                    while j < n and source[j].isalpha():
+                        j += 1
+                    closed = True
+                    break
+                j += 1
+            if closed:
+                out.append(source[i:j])
+                i = j
+                last_token = ")"
+                continue
+
+        if ch.isalpha() or ch == "_" or ch == "$":
+            tok_start = i
+            while i < n and (source[i].isalnum() or source[i] in "_$"):
+                i += 1
+            tok = source[tok_start:i]
+            out.append(tok)
+            last_token = tok
+            continue
+
         out.append(ch)
+        if not ch.isspace():
+            last_token = ch
         i += 1
-    return "".join(out)
+
+    return "".join(out), i
+
+
+def _preprocess_c_style(
+    source: str,
+    *,
+    strip_comments: bool,
+    strip_strings: bool,
+    ext: str = "",
+) -> str:
+    rendered, _ = _scan_c_style_segment(
+        source,
+        0,
+        strip_comments=strip_comments,
+        strip_strings=strip_strings,
+        ext=ext,
+    )
+    return rendered
 
 
 def preprocess_source_for_pattern(
@@ -372,41 +523,44 @@ def preprocess_source_for_pattern(
     if ext in _HASH_COMMENT_EXTS:
         return _preprocess_hash_lang(source, strip_comments=strip_comments, strip_strings=strip_strings)
     if ext in _C_STYLE_COMMENT_EXTS:
-        return _preprocess_c_style(source, strip_comments=strip_comments, strip_strings=strip_strings)
+        return _preprocess_c_style(
+            source, strip_comments=strip_comments, strip_strings=strip_strings, ext=ext
+        )
     if ext in _MARKUP_COMMENT_EXTS:
-        text = source
-        if strip_comments:
-            text = _HTML_COMMENT_RE.sub(lambda m: _blank_preserving_newlines(m.group(0)), text)
         if ext in (".html", ".htm", ".vue", ".svelte"):
-            text = _EMBEDDED_CODE_BLOCK_RE.sub(
-                lambda m: (
-                    m.group(1)
+            def _replace_markup(m: re.Match[str]) -> str:
+                if m.group(1) is not None:
+                    return _blank_preserving_newlines(m.group(1)) if strip_comments else m.group(1)
+                tag_open, tag_name, body, tag_close = m.group(2), m.group(3).lower(), m.group(4), m.group(5)
+                inner_ext = ".js" if tag_name == "script" else ".css"
+                return (
+                    tag_open
                     + _preprocess_c_style(
-                        m.group(2), strip_comments=strip_comments, strip_strings=strip_strings
+                        body, strip_comments=strip_comments, strip_strings=strip_strings, ext=inner_ext
                     )
-                    + m.group(3)
-                ),
-                text,
-            )
-        return text
+                    + tag_close
+                )
+
+            return _MARKUP_TOKEN_RE.sub(_replace_markup, source)
+        if strip_comments:
+            return _HTML_COMMENT_RE.sub(lambda m: _blank_preserving_newlines(m.group(0)), source)
+        return source
     if strip_strings:
-        return _preprocess_c_style(source, strip_comments=False, strip_strings=True)
+        return _preprocess_c_style(source, strip_comments=False, strip_strings=True, ext=ext)
     return source
 
 
 def _list_working_tree_pattern_files(repo_root: Path) -> list[str]:
-    files: list[str] = []
+    files: set[str] = set()
     single = repo_root / PATTERNS_SINGLE_REL_PATH
     if single.is_file():
-        files.append(PATTERNS_SINGLE_REL_PATH)
+        files.add(PATTERNS_SINGLE_REL_PATH)
     pdir = repo_root / PATTERNS_DIR_REL
     if pdir.is_dir():
-        for rf in sorted(list(pdir.rglob("*.yaml")) + list(pdir.rglob("*.yml"))):
+        for rf in list(pdir.rglob("*.yaml")) + list(pdir.rglob("*.yml")):
             if rf.is_file():
-                rel = to_posix(rf.relative_to(repo_root))
-                if rel not in files:
-                    files.append(rel)
-    return files
+                files.add(to_posix(rf.relative_to(repo_root)))
+    return sorted(files)
 
 
 def collect_pattern_rule_sources(
@@ -489,6 +643,8 @@ def _compile_rule(rule: PatternRule, warnings: list[str]) -> bool:
 
 def parse_pattern_sources(
     sources: list[tuple[str, str]],
+    *,
+    overridden_ids: list[str] | None = None,
 ) -> tuple[list[PatternRule], list[str], list[str]]:
     """Parse pattern YAML files into compiled PatternRule list + preset names + config warnings."""
     warnings: list[str] = []
@@ -520,7 +676,7 @@ def parse_pattern_sources(
             for idx, entry in enumerate(raw_presets):
                 if isinstance(entry, str):
                     pname = entry.strip()
-                    if pname:
+                    if pname and pname not in preset_specs:
                         preset_specs[pname] = (rel, {})
                 elif isinstance(entry, dict):
                     for k in sorted(entry):
@@ -530,7 +686,17 @@ def parse_pattern_sources(
                     if not pname:
                         warnings.append(f"{rel}:presets[{idx}]: missing required 'name'; skipped.")
                         continue
-                    preset_specs[pname] = (rel, entry)
+                    prev_ov = preset_specs[pname][1] if pname in preset_specs else {}
+                    merged_ov = dict(prev_ov)
+                    for k in ("level", "scope", "paths", "exclude_paths"):
+                        if k not in entry or entry[k] is None:
+                            continue
+                        if k == "exclude_paths" and isinstance(merged_ov.get("exclude_paths"), list) and isinstance(entry[k], list):
+                            merged_ov[k] = list(merged_ov["exclude_paths"]) + list(entry[k])
+                        else:
+                            merged_ov[k] = entry[k]
+                    merged_ov["name"] = pname
+                    preset_specs[pname] = (rel, merged_ov)
                 else:
                     warnings.append(f"{rel}:presets[{idx}]: expected string or mapping; skipped.")
 
@@ -606,6 +772,8 @@ def parse_pattern_sources(
                 source_file=rel,
             )
             if _compile_rule(rule, warnings):
+                if full_id in custom_rules_by_id and overridden_ids is not None:
+                    overridden_ids.append(full_id)
                 custom_rules_by_id[full_id] = rule
 
     compiled_rules: list[PatternRule] = []
@@ -625,16 +793,20 @@ def parse_pattern_sources(
                 scp_ovr = cand_s
             else:
                 warnings.append(f"{src_rel}:preset '{pname}': invalid scope {cand_s!r}; using default.")
-        paths_ovr = (
-            [str(p) for p in overrides["paths"]]
-            if isinstance(overrides.get("paths"), list)
-            else None
-        )
-        excl_ovr = (
-            [str(p) for p in overrides["exclude_paths"]]
-            if isinstance(overrides.get("exclude_paths"), list)
-            else None
-        )
+        raw_paths_ovr = overrides.get("paths")
+        paths_ovr: list[str] | None = None
+        if raw_paths_ovr is not None:
+            if isinstance(raw_paths_ovr, list):
+                paths_ovr = [str(p) for p in raw_paths_ovr]
+            else:
+                warnings.append(f"{src_rel}:preset '{pname}': 'paths' must be a list; ignored.")
+        raw_excl_ovr = overrides.get("exclude_paths")
+        excl_ovr: list[str] | None = None
+        if raw_excl_ovr is not None:
+            if isinstance(raw_excl_ovr, list):
+                excl_ovr = [str(p) for p in raw_excl_ovr]
+            else:
+                warnings.append(f"{src_rel}:preset '{pname}': 'exclude_paths' must be a list; ignored.")
 
         built = _build_preset_rules(
             pname,
@@ -667,7 +839,7 @@ def _read_text_file_safe(full_path: Path) -> str | None:
         return None
     if b"\x00" in raw[:8192]:
         return None
-    return raw.decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _rule_matches_path(rule: PatternRule, rel_path: str) -> bool:
@@ -770,7 +942,7 @@ def evaluate_pattern_rules(
             processed = _get_processed(rel, raw_text, rule.strip_comments, rule.strip_strings)
             owners = policy.resolve_owners(rel) if policy is not None else []
 
-            if rule.multiline:
+            if rule.multiline or rule.dotall:
                 reported_lines: set[int] = set()
                 for m in compiled.finditer(processed):
                     start_ln = processed.count("\n", 0, m.start()) + 1
@@ -843,7 +1015,8 @@ def run_pattern_engine(
     sources, rule_source, pending_count = collect_pattern_rule_sources(
         repo_root, policy, use_working_tree=use_working_tree
     )
-    rules, active_presets, warnings = parse_pattern_sources(sources)
+    overridden_ids: list[str] = []
+    rules, active_presets, warnings = parse_pattern_sources(sources, overridden_ids=overridden_ids)
     findings = evaluate_pattern_rules(
         repo_root,
         policy,
@@ -859,5 +1032,6 @@ def run_pattern_engine(
         "pattern_presets": active_presets,
         "pattern_rule_source": rule_source,
         "pending_working_tree_rule_files": pending_count,
+        "overridden_rule_ids": overridden_ids,
     }
     return findings, meta, warnings

@@ -614,6 +614,16 @@ def _count_physical_lines_file(path: Path) -> int | None:
     return len(raw.decode("utf-8", errors="replace").splitlines())
 
 
+def _safe_pos_int(raw: object, default: int) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return val if val >= 1 else default
+
+
 def run_gate3(
     repo_root: Path,
     policy: PolicyBundle,
@@ -624,10 +634,11 @@ def run_gate3(
     """Execute Gate 3: Blast radius, new third-party dependencies, formatting noise, and file size ratchet."""
     gate_name = "gate-3-scope"
     scope_cfg = (policy.architecture or {}).get("scope_guard", {}) or {}
-    max_files = int(scope_cfg.get("max_files_changed_warn", 20))
-    max_lines = int(scope_cfg.get("max_lines_changed_warn", 800))
-    max_modules = int(scope_cfg.get("max_unrelated_modules_warn", 3))
-    flag_new_deps = bool(scope_cfg.get("flag_new_dependencies", True))
+    max_files = _safe_pos_int(scope_cfg.get("max_files_changed_warn"), 20)
+    max_lines = _safe_pos_int(scope_cfg.get("max_lines_changed_warn"), 800)
+    max_modules = _safe_pos_int(scope_cfg.get("max_unrelated_modules_warn"), 3)
+    raw_flag_deps = scope_cfg.get("flag_new_dependencies")
+    flag_new_deps = True if raw_flag_deps is None else bool(raw_flag_deps)
 
     ratchet_cfg = scope_cfg.get("file_size_ratchet")
     ratchet_enabled = isinstance(ratchet_cfg, dict) and ratchet_cfg.get("enabled") is True
@@ -638,14 +649,10 @@ def run_gate3(
     ratchet_exclude: list[str] = []
     diff_base: str | None = None
     if ratchet_enabled and isinstance(ratchet_cfg, dict):
-        raw_lim = ratchet_cfg.get("max_new_file_lines", 600)
-        if not isinstance(raw_lim, bool):
-            try:
-                ratchet_max_lines = max(1, int(raw_lim))
-            except (TypeError, ValueError):
-                ratchet_max_lines = 600
-        ratchet_forbid_growth = bool(ratchet_cfg.get("forbid_oversized_growth", True))
-        raw_lvl = str(ratchet_cfg.get("level", "ERROR")).upper().strip()
+        ratchet_max_lines = _safe_pos_int(ratchet_cfg.get("max_new_file_lines"), 600)
+        raw_fg = ratchet_cfg.get("forbid_oversized_growth")
+        ratchet_forbid_growth = True if raw_fg is None else bool(raw_fg)
+        raw_lvl = str(ratchet_cfg.get("level") or "ERROR").upper().strip()
         ratchet_level = raw_lvl if raw_lvl in ("ERROR", "WARNING") else "ERROR"
         if isinstance(ratchet_cfg.get("include_globs"), list):
             ratchet_include = [str(g) for g in ratchet_cfg["include_globs"]]

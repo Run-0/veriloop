@@ -6,6 +6,8 @@ IMPORTANT: Do NOT import PyYAML or heavy modules in this file so startup stays f
 from __future__ import annotations
 
 import json
+import os
+import posixpath
 import re
 import sys
 from pathlib import Path
@@ -48,16 +50,24 @@ def _is_protected_path(raw_path: str, workspace_root: Path | None = None) -> boo
     norm = _norm_posix(raw_path)
     if workspace_root is not None:
         try:
-            rel = _norm_posix(str(Path(raw_path).resolve().relative_to(workspace_root.resolve())))
+            ws_resolved = workspace_root.resolve()
+            p = Path(raw_path)
+            target_resolved = p.resolve() if p.is_absolute() else (ws_resolved / p).resolve()
+            rel = _norm_posix(str(target_resolved.relative_to(ws_resolved)))
             norm = rel
         except (OSError, ValueError):
             pass
+    norm = posixpath.normpath(norm)
+    while norm.startswith("./"):
+        norm = norm[2:]
+    cmp_norm = norm.lower() if os.name == "nt" else norm
     for pat in _PROTECTED_SUFFIXES_OR_PREFIXES:
-        if pat.endswith("/"):
-            if norm.startswith(pat) or f"/{pat}" in norm:
+        cmp_pat = pat.lower() if os.name == "nt" else pat
+        if cmp_pat.endswith("/"):
+            if cmp_norm.startswith(cmp_pat) or f"/{cmp_pat}" in cmp_norm:
                 return True
         else:
-            if norm == pat or norm.endswith(f"/{pat}"):
+            if cmp_norm == cmp_pat or cmp_norm.endswith(f"/{cmp_pat}"):
                 return True
     return False
 

@@ -121,7 +121,7 @@ Access outputs from a subsequent step using `steps.<id>.outputs.<name>`:
 ### Safe Fork PR Handling
 - The **default zero-secret mode** (`permissions: contents: read`, no `reviewer-cmd`, `upload-sarif: "false"`, `post-pr-comments: "false"`) is completely safe on standard `pull_request` events, including untrusted external forks.
 - When opting into `reviewer-cmd`, `post-pr-comments: "true"`, or `upload-sarif: "true"`, **never** expose write tokens or LLM API keys to untrusted fork PRs via `pull_request_target`.
-- All policies (`.veriloop/profile.yaml`, `architecture.yaml`, `dismissed.md`, `semgrep/`) are automatically read from the **trusted base branch**, so a malicious PR cannot silently disable guardrails or inject commands.
+- All policies (`.veriloop/profile.yaml`, `architecture.yaml`, `dismissed.md`, `rules/patterns.yaml`, `patterns/`, `semgrep/`) are automatically read from the **trusted base branch**, so a malicious PR cannot silently disable guardrails or inject commands.
 
 ### GitHub Enterprise Server (GHES)
 `veriloop pr-comment` automatically respects `GITHUB_SERVER_URL` and `GITHUB_API_URL`, so GitHub Enterprise Server works without extra configuration.

@@ -52,6 +52,21 @@ _FALLBACK_PROMPTS: dict[str, str] = {
 }
 
 
+_EXPECTED_SCHEMA_KEYS = frozenset({"findings", "suspicions", "subagent_id", "candidates"})
+
+
+def _score_json_candidate(obj: dict[str, Any] | list[Any]) -> int:
+    if isinstance(obj, dict):
+        if any(k in obj for k in _EXPECTED_SCHEMA_KEYS):
+            return 4
+        return 2 if obj else 0
+    if isinstance(obj, list):
+        if obj and all(isinstance(x, dict) for x in obj):
+            return 3
+        return 1 if obj else 0
+    return 0
+
+
 def extract_json_from_llm_output(raw: str) -> dict[str, Any] | list[Any]:
     """Robustly extract JSON from raw CLI stdout (strips prose & markdown code fences)."""
     text = raw.strip()
@@ -66,26 +81,38 @@ def extract_json_from_llm_output(raw: str) -> dict[str, Any] | list[Any]:
     except ValueError:
         pass
 
-    # 2. Markdown code fence extraction
+    # 2. Markdown code fence extraction (prefer AICR schema payloads over stray snippets)
+    fence_candidates: list[dict[str, Any] | list[Any]] = []
     for match in _FENCE_RE.finditer(text):
         inner = match.group(1).strip()
         try:
             parsed = json.loads(inner)
             if isinstance(parsed, (dict, list)):
-                return parsed
+                fence_candidates.append(parsed)
         except ValueError:
             continue
+    if fence_candidates:
+        return max(fence_candidates, key=_score_json_candidate)
 
-    # 3. Scan for outermost JSON object or array
+    # 3. Scan for outermost JSON objects/arrays and select best-matching payload
     decoder = json.JSONDecoder()
-    for idx, ch in enumerate(text):
+    scan_candidates: list[dict[str, Any] | list[Any]] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        ch = text[idx]
         if ch in ("{", "["):
             try:
-                parsed, _ = decoder.raw_decode(text, idx)
+                parsed, end_idx = decoder.raw_decode(text, idx)
                 if isinstance(parsed, (dict, list)):
-                    return parsed
+                    scan_candidates.append(parsed)
+                    idx = end_idx
+                    continue
             except ValueError:
-                continue
+                pass
+        idx += 1
+    if scan_candidates:
+        return max(scan_candidates, key=_score_json_candidate)
 
     raise ValueError("Could not extract valid JSON from reviewer CLI output")
 
@@ -322,12 +349,13 @@ def run_cross_model_review(
         # Stage 3: Independent adversarial falsification on lean judge-sliced bundle
         judge_prompt = _load_role_prompt("aicr-judge")
         judge_bundle = slice_bundle_for_judge(bundle, prefiltered)
+        judge_context = {k: v for k, v in judge_bundle.items() if k != "prefiltered"}
         falsify_prompt = (
             f"{judge_prompt}\n\n"
             "## PREFILTERED CANDIDATES\n"
             f"```json\n{json.dumps(prefiltered, indent=2, ensure_ascii=False)}\n```\n\n"
             "## ISOLATED JUDGE BUNDLE (CANDIDATE-SCOPED)\n"
-            f"```json\n{json.dumps(judge_bundle, indent=2, ensure_ascii=False)}\n```\n"
+            f"```json\n{json.dumps(judge_context, indent=2, ensure_ascii=False)}\n```\n"
             "Return strict JSON only."
         )
         judged_data = invoke_reviewer_cmd(str(effective_falsifier), falsify_prompt, root, retries=1)

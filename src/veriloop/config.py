@@ -600,8 +600,19 @@ def _glob_to_regex_body(pat: str) -> str:
                 inner = pat[i + 1 : end]
                 if inner.startswith("!"):
                     inner = "^" + inner[1:]
-                regex_parts.append(f"[{inner}]")
-                i = end + 1
+                if not inner or inner == "^" or "[" in inner or "/" in inner or "..." in inner:
+                    regex_parts.append(re.escape(ch))
+                    i += 1
+                else:
+                    cand = f"[{inner}]"
+                    try:
+                        re.compile(cand)
+                    except re.error:
+                        regex_parts.append(re.escape(ch))
+                        i += 1
+                    else:
+                        regex_parts.append(cand)
+                        i = end + 1
         elif ch == "{":
             brace = _find_matching_brace(pat, i)
             if brace is None:
@@ -917,10 +928,13 @@ def load_policy(
         PATTERNS_SINGLE_REL_PATH,
     }
     patterns_prefix = f"{PATTERNS_DIR_REL}/"
+    semgrep_prefix = ".veriloop/semgrep/"
     modified_policy = sorted(
         p
         for p in (changed_paths or set())
-        if to_posix(p) in policy_files or to_posix(p).startswith(patterns_prefix)
+        if to_posix(p) in policy_files
+        or to_posix(p).startswith(patterns_prefix)
+        or to_posix(p).startswith(semgrep_prefix)
     )
 
     # Load CODEOWNERS (for team tier routing slot)

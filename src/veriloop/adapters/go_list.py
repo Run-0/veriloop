@@ -30,14 +30,47 @@ def _parse_go_list_stream(raw: str) -> list[dict[str, Any]]:
     return objs
 
 
+def _go_pkg_rel_dir(repo_root: Path, raw_dir: str) -> str:
+    try:
+        rel_dir = to_posix(Path(raw_dir).resolve().relative_to(repo_root.resolve()))
+    except ValueError:
+        rel_dir = to_posix(raw_dir)
+    return "" if rel_dir == "." else rel_dir
+
+
+def _go_pkg_mod_key(repo_root: Path, pkg: dict[str, Any], rel_dir: str, imp_path: str) -> str:
+    mod_info = pkg.get("Module")
+    if isinstance(mod_info, dict) and mod_info.get("Dir"):
+        return _go_pkg_rel_dir(repo_root, str(mod_info["Dir"]))
+    # Infer module root by stripping trailing segments shared with ImportPath (e.g. service-a/api + app/api -> service-a)
+    dir_parts = [p for p in rel_dir.split("/") if p]
+    imp_parts = [p for p in imp_path.split("/") if p]
+    while len(dir_parts) > 1 and len(imp_parts) > 1 and dir_parts[-1] == imp_parts[-1]:
+        dir_parts.pop()
+        imp_parts.pop()
+    return "/".join(dir_parts)
+
+
+def _common_prefix_depth(dir_a: str, file_b: str) -> int:
+    a_parts = [p for p in dir_a.split("/") if p]
+    b_parts = [p for p in file_b.split("/")[:-1] if p]
+    depth = 0
+    for sa, sb in zip(a_parts, b_parts):
+        if sa != sb:
+            break
+        depth += 1
+    return depth
+
+
 def extract_edges_from_go_packages(
     repo_root: Path,
     packages: list[dict[str, Any]],
     target_files: set[str],
 ) -> list[ImportEdge]:
     """Convert `go list -json` package descriptors into file-level ImportEdge records."""
-    import_path_to_file: dict[str, str] = {}
-    pkg_dir_rel: dict[str, str] = {}
+    mod_import_to_file: dict[str, dict[str, str]] = {}
+    global_candidates: dict[str, list[str]] = {}
+    pkg_records: list[tuple[dict[str, Any], str, str]] = []
 
     for pkg in packages:
         imp_path = str(pkg.get("ImportPath", "")).strip()
@@ -45,28 +78,34 @@ def extract_edges_from_go_packages(
         go_files = [str(f) for f in (pkg.get("GoFiles") or []) if str(f).endswith(".go")]
         if not imp_path or not raw_dir or not go_files:
             continue
-        try:
-            rel_dir = to_posix(Path(raw_dir).resolve().relative_to(repo_root.resolve()))
-        except ValueError:
-            rel_dir = to_posix(raw_dir)
-        pkg_dir_rel[imp_path] = "" if rel_dir == "." else rel_dir
-        first_file = f"{rel_dir}/{go_files[0]}" if rel_dir and rel_dir != "." else go_files[0]
-        import_path_to_file[imp_path] = to_posix(first_file)
+        rel_dir = _go_pkg_rel_dir(repo_root, raw_dir)
+        mod_key = _go_pkg_mod_key(repo_root, pkg, rel_dir, imp_path)
+        first_file = to_posix(f"{rel_dir}/{go_files[0]}" if rel_dir else go_files[0])
+        mod_import_to_file.setdefault(mod_key, {})[imp_path] = first_file
+        cands = global_candidates.setdefault(imp_path, [])
+        if first_file not in cands:
+            cands.append(first_file)
+        pkg_records.append((pkg, rel_dir, mod_key))
 
     edges: list[ImportEdge] = []
-    for pkg in packages:
-        imp_path = str(pkg.get("ImportPath", "")).strip()
-        rel_dir = pkg_dir_rel.get(imp_path)
-        if rel_dir is None:
-            continue
+    for pkg, rel_dir, mod_key in pkg_records:
         go_files = [str(f) for f in (pkg.get("GoFiles") or []) if str(f).endswith(".go")]
         imports = [str(i) for i in (pkg.get("Imports") or [])]
+        local_map = mod_import_to_file.get(mod_key, {})
         for fname in go_files:
             src_rel = to_posix(f"{rel_dir}/{fname}" if rel_dir else fname)
             if target_files and src_rel not in target_files:
                 continue
             for dep in imports:
-                target_file = import_path_to_file.get(dep)
+                target_file = local_map.get(dep)
+                if not target_file:
+                    cands = global_candidates.get(dep) or []
+                    if len(cands) == 1:
+                        target_file = cands[0]
+                    elif len(cands) > 1:
+                        scored = sorted(cands, key=lambda c: _common_prefix_depth(rel_dir, c), reverse=True)
+                        if _common_prefix_depth(rel_dir, scored[0]) > _common_prefix_depth(rel_dir, scored[1]):
+                            target_file = scored[0]
                 if target_file and target_file != src_rel:
                     edges.append(
                         ImportEdge(
@@ -134,7 +173,7 @@ class GoListAdapter:
                 notes=["No go.mod found in repository; skipped `go list -json ./...`."],
             )
 
-        packages: list[dict[str, Any]] = []
+        raw_edges: list[ImportEdge] = []
         notes: list[str] = []
         succeeded = 0
         for mod_dir in mod_dirs:
@@ -153,7 +192,11 @@ class GoListAdapter:
                 if res.returncode != 0 or not res.stdout.strip():
                     notes.append(f"`go list -json ./...` in {label} failed (exit {res.returncode}); skipped module.")
                     continue
-                packages.extend(_parse_go_list_stream(res.stdout))
+                mod_pkgs = _parse_go_list_stream(res.stdout)
+                for p in mod_pkgs:
+                    if not isinstance(p.get("Module"), dict):
+                        p["Module"] = {"Dir": str(cwd)}
+                raw_edges.extend(extract_edges_from_go_packages(repo_root, mod_pkgs, go_targets))
                 succeeded += 1
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 notes.append(f"`go list` error in {label}: {exc}")
@@ -165,7 +208,6 @@ class GoListAdapter:
                 notes=notes or ["`go list -json ./...` produced no packages; skipped."],
             )
 
-        raw_edges = extract_edges_from_go_packages(repo_root, packages, go_targets)
         seen_edges: set[tuple[str, str, str]] = set()
         edges: list[ImportEdge] = []
         for edge in raw_edges:

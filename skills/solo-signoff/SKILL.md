@@ -27,4 +27,4 @@ Aggregates `.veriloop/reports/guardrail-latest.json` and `.veriloop/reports/aicr
 - **`Accept Evolution`**:
   - Draft updates to `.veriloop/arch/architecture.yaml`, `.veriloop/rules/cross-layer-contracts.md`, or a new `ADR-xxxx.md` via `/evolve` proposal confirmation.
 - **`Promote to CI`**:
-  - Hand off to `/evolve` (`PROMOTE_TO_CI`) to draft a deterministic `.veriloop/semgrep/<rule>.yaml` or `architecture.yaml` constraint and mark the source pitfall `promoted_to_ci`.
+  - Hand off to `/evolve` (`PROMOTE_TO_CI`) to draft a deterministic `.veriloop/rules/patterns.yaml` / `.veriloop/patterns/<rule>.yaml` or `architecture.yaml` constraint (or `.veriloop/semgrep/<rule>.yaml` for deep AST/taint rules) and mark the source pitfall `promoted_to_ci`.

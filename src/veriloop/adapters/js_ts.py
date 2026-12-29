@@ -32,26 +32,40 @@ _IMPORT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"""\bimport\s*\(\s*["']([^"']+)["']\s*\)"""),
 )
 
-_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
-_SFC_SCRIPT_RE = re.compile(r"<script\b[^>]*>([\s\S]*?)</script>", re.IGNORECASE)
+_SFC_TOKEN_RE = re.compile(
+    r"(<!--[\s\S]*?-->)|(<script\b[^>]*>)([\s\S]*?)(</script>)",
+    re.IGNORECASE,
+)
 _ALIAS_BLOCK_RE = re.compile(r"\balias\s*:\s*([{\[])")
+_VITE_RESOLVE_CALL_RE = re.compile(r"""(?:path\.)?(?:resolve|join)\s*\(""")
 _VITE_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"""fileURLToPath\s*\(\s*new\s+URL\s*\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)\s*\)"""),
     re.compile(r"""new\s+URL\s*\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)\s*"""),
-    re.compile(r"""(?:path\.)?(?:resolve|join)\s*\([^,\n]+,\s*["']([^"']+)["']\s*\)"""),
     re.compile(r"""^\s*["']([^"']+)["']"""),
 )
 _VITE_KEY_RE = re.compile(r"""^\s*(?:["']([^"']+)["']|([A-Za-z_@$][A-Za-z0-9_@$/-]*))\s*:\s*([\s\S]+)$""")
+_JS_REGEX_PREV_KEYWORDS: frozenset[str] = frozenset(
+    {"return", "case", "throw", "in", "of", "typeof", "void", "delete", "await", "yield", "else", "do", "new"}
+)
+
+
+def _can_start_js_regex(prev_token: str) -> bool:
+    if not prev_token:
+        return True
+    if prev_token in _JS_REGEX_PREV_KEYWORDS:
+        return True
+    return prev_token[-1] in "([,{;:!&|?=+-*~%^<>}"
 
 
 def _strip_js_comments_preserving_lines(source: str) -> str:
-    """Remove `//` and `/* ... */` comments while preserving line numbers."""
+    """Remove `//` and `/* ... */` comments while preserving line numbers, strings, and regexes."""
     out: list[str] = []
     i = 0
     n = len(source)
     in_single = False
     in_double = False
     in_template = False
+    last_token = ""
     while i < n:
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
@@ -63,6 +77,7 @@ def _strip_js_comments_preserving_lines(source: str) -> str:
                 continue
             if ch == "'":
                 in_single = False
+                last_token = "'"
             i += 1
         elif in_double:
             out.append(ch)
@@ -72,6 +87,7 @@ def _strip_js_comments_preserving_lines(source: str) -> str:
                 continue
             if ch == '"':
                 in_double = False
+                last_token = '"'
             i += 1
         elif in_template:
             out.append(ch)
@@ -81,6 +97,7 @@ def _strip_js_comments_preserving_lines(source: str) -> str:
                 continue
             if ch == "`":
                 in_template = False
+                last_token = "`"
             i += 1
         else:
             if ch == "/" and nxt == "/":
@@ -95,6 +112,41 @@ def _strip_js_comments_preserving_lines(source: str) -> str:
                     if source[i] == "\n":
                         out.append("\n")
                     i += 1
+            elif ch == "/" and _can_start_js_regex(last_token):
+                j = i + 1
+                in_class = False
+                closed = False
+                while j < n and source[j] != "\n":
+                    rc = source[j]
+                    if rc == "\\" and j + 1 < n and source[j + 1] != "\n":
+                        j += 2
+                        continue
+                    if rc == "[":
+                        in_class = True
+                    elif rc == "]":
+                        in_class = False
+                    elif rc == "/" and not in_class:
+                        j += 1
+                        while j < n and source[j].isalpha():
+                            j += 1
+                        closed = True
+                        break
+                    j += 1
+                if closed:
+                    out.append(source[i:j])
+                    i = j
+                    last_token = ")"
+                    continue
+                out.append(ch)
+                last_token = ch
+                i += 1
+            elif ch.isalpha() or ch in ("_", "$"):
+                tok_start = i
+                while i < n and (source[i].isalnum() or source[i] in ("_", "$")):
+                    i += 1
+                tok = source[tok_start:i]
+                out.append(tok)
+                last_token = tok
             else:
                 if ch == "'":
                     in_single = True
@@ -102,6 +154,8 @@ def _strip_js_comments_preserving_lines(source: str) -> str:
                     in_double = True
                 elif ch == "`":
                     in_template = True
+                elif not ch.isspace():
+                    last_token = ch
                 out.append(ch)
                 i += 1
     return "".join(out)
@@ -109,15 +163,17 @@ def _strip_js_comments_preserving_lines(source: str) -> str:
 
 def _extract_sfc_scripts_preserving_lines(source: str) -> str:
     """Extract all `<script>` blocks from `.vue`/`.svelte` files while keeping exact line numbers."""
-    no_html_comments = _HTML_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), source)
     chunks: list[str] = []
     pos = 0
-    for match in _SFC_SCRIPT_RE.finditer(no_html_comments):
-        body_start, body_end = match.span(1)
-        chunks.append("\n" * no_html_comments[pos:body_start].count("\n"))
-        chunks.append(match.group(1))
+    for match in _SFC_TOKEN_RE.finditer(source):
+        if match.group(1) is not None:
+            # HTML comment outside `<script>`: skip (newline count preserved at next boundary)
+            continue
+        body_start, body_end = match.span(3)
+        chunks.append("\n" * source[pos:body_start].count("\n"))
+        chunks.append(match.group(3))
         pos = body_end
-    chunks.append("\n" * no_html_comments[pos:].count("\n"))
+    chunks.append("\n" * source[pos:].count("\n"))
     return "".join(chunks)
 
 
@@ -217,6 +273,23 @@ def _extract_balanced_block(text: str, open_idx: int) -> str:
 
 def _extract_vite_target(expr: str) -> str | None:
     stripped = expr.strip()
+    rm = _VITE_RESOLVE_CALL_RE.search(stripped)
+    if rm:
+        paren_idx = rm.end() - 1
+        call_block = _extract_balanced_block(stripped, paren_idx)
+        inner = call_block[1:-1] if call_block.endswith(")") else call_block[1:]
+        args = _split_top_level_commas(inner)
+        if len(args) >= 2:
+            segs: list[str] = []
+            for arg in args[1:]:
+                sm = re.match(r"""^\s*["']([^"']+)["']\s*$""", arg)
+                if sm:
+                    segs.append(sm.group(1).strip())
+                else:
+                    segs = []
+                    break
+            if segs:
+                return posixpath.join(*segs)
     for pat in _VITE_TARGET_PATTERNS:
         m = pat.search(stripped)
         if m:
@@ -321,7 +394,7 @@ def _parse_vite_aliases(cfg_path: Path, cfg_dir: str) -> list[tuple[str, list[st
 
 def _discover_js_configs(
     repo_root: Path, all_repo_files: list[str]
-) -> dict[str, tuple[str, list[tuple[str, list[str]]]]]:
+) -> dict[str, tuple[str | None, list[tuple[str, list[str]]]]]:
     """Auto-discover tsconfig/jsconfig/vite.config across arbitrary Monorepo directories."""
     by_dir: dict[str, set[str]] = {}
     config_names = set(_TSCONFIG_NAMES) | set(_VITE_CONFIG_NAMES)
@@ -342,9 +415,9 @@ def _discover_js_configs(
         if (repo_root / fname).is_file():
             by_dir.setdefault("", set()).add(fname)
 
-    resolved: dict[str, tuple[str, list[tuple[str, list[str]]]]] = {}
+    resolved: dict[str, tuple[str | None, list[tuple[str, list[str]]]]] = {}
     for cfg_dir, names in by_dir.items():
-        base_url = ""
+        base_url: str | None = None
         merged_aliases: list[tuple[str, list[str]]] = []
         base_dir_path = (repo_root / cfg_dir) if cfg_dir else repo_root
 
@@ -352,7 +425,7 @@ def _discover_js_configs(
             if ts_name not in names:
                 continue
             b_url, ts_aliases = _parse_tsconfig_file(base_dir_path / ts_name, cfg_dir)
-            if b_url is not None and not base_url:
+            if b_url is not None and base_url is None:
                 base_url = b_url
             merged_aliases.extend(ts_aliases)
 
@@ -361,7 +434,7 @@ def _discover_js_configs(
                 continue
             merged_aliases.extend(_parse_vite_aliases(base_dir_path / vite_name, cfg_dir))
 
-        if base_url or merged_aliases:
+        if base_url is not None or merged_aliases:
             resolved[cfg_dir] = (base_url, merged_aliases)
     return resolved
 
@@ -369,7 +442,8 @@ def _discover_js_configs(
 def _load_tsconfig_aliases(repo_root: Path) -> tuple[str, list[tuple[str, list[str]]]]:
     """Backward-compatible helper returning root tsconfig/jsconfig aliases."""
     configs = _discover_js_configs(repo_root, [])
-    return configs.get("", ("", []))
+    base_url, aliases = configs.get("", (None, []))
+    return (base_url or "", aliases)
 
 
 def _ancestor_dirs(rel_file: str) -> list[str]:
@@ -464,8 +538,9 @@ def _resolve_specifier(
         found = _match_aliases(specifier, file_set, "", aliases)
         if found:
             return found
-        if base_url:
-            found = _resolve_candidate_path(posixpath.join(base_url, specifier), file_set)
+        if base_url is not None:
+            cand = posixpath.join(base_url, specifier) if base_url else specifier
+            found = _resolve_candidate_path(cand, file_set)
             if found:
                 return found
 

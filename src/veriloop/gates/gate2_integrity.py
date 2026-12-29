@@ -155,12 +155,29 @@ def run_gate2(
 
     for diff_file in changes:
         path = diff_file.path
+        old_path = diff_file.old_path
         owners = policy.resolve_owners(path)
         is_dirty = path in dirty_paths
+        any_dirty = is_dirty or (old_path is not None and old_path in dirty_paths)
+        candidate_paths = [p for p in (path, old_path) if p]
 
-        # 1. Protected paths (SEC-1: NO CLI bypass; uncommitted edits ALWAYS ERROR)
-        if match_any_glob(path, hard_deny):
-            if not is_dirty and has_arch_tag:
+        # 1. Protected paths (SEC-1: NO CLI bypass; uncommitted edits & renames ALWAYS checked)
+        matched_hard = [p for p in candidate_paths if match_any_glob(p, hard_deny)]
+        matched_warn = [
+            p
+            for p in candidate_paths
+            if match_any_glob(p, warn_on_edit)
+            or (
+                policy.tier == "team"
+                and policy.profile_cfg.team.require_pr_for_rule_changes
+                and p.startswith(".veriloop/")
+            )
+        ]
+        if matched_hard:
+            prot_target = (
+                f"{old_path} -> {path}" if (diff_file.status == "R" and old_path) else matched_hard[0]
+            )
+            if not any_dirty and has_arch_tag:
                 findings.append(
                     Finding(
                         gate=gate_name,
@@ -169,7 +186,7 @@ def run_gate2(
                         file=path,
                         line=1,
                         message=(
-                            f"Protected policy/CI file '{path}' modified with explicit commit/PR intent tag."
+                            f"Protected policy/CI file '{prot_target}' modified with explicit commit/PR intent tag."
                         ),
                         remediation_hint=(
                             "Verify this policy change during human sign-off. Per SEC-1, review still "
@@ -183,7 +200,7 @@ def run_gate2(
             else:
                 reason = (
                     "Working tree has uncommitted edits to a protected file (commit intent tags cannot excuse uncommitted edits)."
-                    if is_dirty
+                    if any_dirty
                     else "No bracketed [arch-change] or [guardrail-update] intent tag found in commits/PR text, nor matching PR label."
                 )
                 findings.append(
@@ -193,7 +210,7 @@ def run_gate2(
                         level="ERROR",
                         file=path,
                         line=1,
-                        message=f"Unauthorized edit to protected file '{path}'. {reason}",
+                        message=f"Unauthorized edit to protected file '{prot_target}'. {reason}",
                         remediation_hint=(
                             "Revert edits to protected policy/CI files if unintended. If this change is "
                             "explicitly approved by a human, commit it with `[arch-change]` or "
@@ -205,11 +222,10 @@ def run_gate2(
                         owners=owners,
                     )
                 )
-        elif match_any_glob(path, warn_on_edit) or (
-            policy.tier == "team"
-            and policy.profile_cfg.team.require_pr_for_rule_changes
-            and path.startswith(".veriloop/")
-        ):
+        elif matched_warn:
+            warn_target = (
+                f"{old_path} -> {path}" if (diff_file.status == "R" and old_path) else matched_warn[0]
+            )
             findings.append(
                 Finding(
                     gate=gate_name,
@@ -217,9 +233,9 @@ def run_gate2(
                     level="WARNING",
                     file=path,
                     line=1,
-                    message=f"Sensitive rule/lock file '{path}' was modified.",
+                    message=f"Sensitive rule/lock file '{warn_target}' was modified.",
                     remediation_hint="Confirm this change intentionally belongs to the task during sign-off.",
-                    related_docs=[path],
+                    related_docs=[matched_warn[0]],
                     escalate_to_signoff=True,
                     owners=owners,
                 )
@@ -294,11 +310,16 @@ def run_gate2(
                     escape_hatch_hits.append((path, lineno, line_text.strip()))
 
         # 2. Smart test integrity (RUN-4)
-        if not test_enabled or not match_any_glob(path, test_globs):
+        path_is_test = match_any_glob(path, test_globs)
+        old_is_test = bool(old_path and match_any_glob(old_path, test_globs))
+        if not test_enabled or (not path_is_test and not old_is_test):
             continue
 
-        if diff_file.is_deleted:
-            if not is_dirty and has_test_tag:
+        if diff_file.is_deleted or (old_is_test and not path_is_test):
+            del_label = (
+                f"{old_path} -> {path}" if (old_is_test and not path_is_test and old_path) else path
+            )
+            if not any_dirty and has_test_tag:
                 findings.append(
                     Finding(
                         gate=gate_name,
@@ -306,7 +327,7 @@ def run_gate2(
                         level="WARNING",
                         file=path,
                         line=1,
-                        message=f"Test file '{path}' deleted with [test-update] intent tag.",
+                        message=f"Test file '{del_label}' deleted/removed with [test-update] intent tag.",
                         remediation_hint="Confirm during sign-off that removed test coverage is replaced or obsolete.",
                         escalate_to_signoff=True,
                         owners=owners,
@@ -321,7 +342,7 @@ def run_gate2(
                         file=path,
                         line=1,
                         message=(
-                            f"Test file '{path}' was deleted without [test-update] tag "
+                            f"Test file '{del_label}' was deleted/removed without [test-update] tag "
                             "(downgraded to WARNING per block_deleted_tests_without_tag=false)."
                         ),
                         remediation_hint="Confirm during sign-off that deleted test coverage is no longer needed.",
@@ -337,7 +358,7 @@ def run_gate2(
                         level="ERROR",
                         file=path,
                         line=1,
-                        message=f"Test file '{path}' was deleted without human-approved [test-update] commit/PR tag.",
+                        message=f"Test file '{del_label}' was deleted/removed without human-approved [test-update] commit/PR tag.",
                         remediation_hint=(
                             "Restore the deleted test file. If removal is genuinely intentional, obtain human "
                             "confirmation and commit with `[test-update]` in the commit message (or add the "

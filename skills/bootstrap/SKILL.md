@@ -22,4 +22,4 @@ Use this skill to set up `veriloop` in a new or existing repository, or to upgra
    - Keep root `AGENTS.md` strictly `<= 100 lines` and `<= 4 KB`.
 4. **Verify Baseline**:
    - Run `veriloop check --fast` and verify 0 unexpected `ERROR` findings.
-   - Remind the user that `.veriloop/reports/` is gitignored and policy edits (`profile.yaml`, `architecture.yaml`, `dismissed.md`, `_index.yaml`, `semgrep/`) require `[arch-change]` or `[guardrail-update]` in commit messages once committed.
+   - Remind the user that `.veriloop/reports/` is gitignored and policy edits (`profile.yaml`, `architecture.yaml`, `dismissed.md`, `_index.yaml`, `rules/patterns.yaml`, `patterns/`, `semgrep/`) require `[arch-change]` or `[guardrail-update]` in commit messages once committed.

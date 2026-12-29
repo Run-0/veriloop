@@ -121,7 +121,7 @@ jobs:
 ### Fork PR 安全边界
 - **默认零密钥模式**（仅 `permissions: contents: read`，不设 `reviewer-cmd`，`upload-sarif: "false"`，`post-pr-comments: "false"`）可直接安全用于 `pull_request` 事件，包括不可信的外部 Fork PR。
 - 如果开启 `reviewer-cmd`、`post-pr-comments: "true"` 或 `upload-sarif: "true"`，**切勿**在不可信 Fork PR 中通过 `pull_request_target` 暴露写权限 Token 或 LLM 密钥。
-- 所有规则文件（`.veriloop/profile.yaml`、`architecture.yaml`、`dismissed.md`、`semgrep/`）均强制从**受信任的基线分支**读取，恶意 PR 无法通过改配置关闭门禁或注入命令。
+- 所有规则文件（`.veriloop/profile.yaml`、`architecture.yaml`、`dismissed.md`、`rules/patterns.yaml`、`patterns/`、`semgrep/`）均强制从**受信任的基线分支**读取，恶意 PR 无法通过改配置关闭门禁或注入命令。
 
 ### GitHub Enterprise Server（GHES）
 `veriloop pr-comment` 会自动读取 `GITHUB_SERVER_URL` 与 `GITHUB_API_URL`，无需额外配置即可支持企业版 GitHub。

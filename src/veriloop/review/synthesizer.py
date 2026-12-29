@@ -60,7 +60,18 @@ def _load_all_inputs(input_paths: list[Path]) -> list[dict[str, Any]]:
     return collected
 
 
-def _read_file_lines_safe(repo_root: Path, rel_path: str) -> list[str] | None:
+def _coerce_str_list(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, (list, tuple, set)):
+        return [str(x) for x in val if x is not None and str(x).strip()]
+    return []
+
+
+def _resolve_and_read_file_lines_safe(repo_root: Path, rel_path: str) -> tuple[str, list[str]] | None:
     raw = str(rel_path or "").strip()
     posix = to_posix(raw)
     if (
@@ -78,10 +89,16 @@ def _read_file_lines_safe(repo_root: Path, rel_path: str) -> list[str] | None:
         return None
     if not full.is_relative_to(root_resolved) or not full.is_file():
         return None
+    canonical = to_posix(full.relative_to(root_resolved))
     try:
-        return full.read_text(encoding="utf-8", errors="replace").splitlines()
+        return canonical, full.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return None
+
+
+def _read_file_lines_safe(repo_root: Path, rel_path: str) -> list[str] | None:
+    res = _resolve_and_read_file_lines_safe(repo_root, rel_path)
+    return res[1] if res is not None else None
 
 
 def _title_tokens(title: str) -> set[str]:
@@ -129,7 +146,7 @@ def slice_bundle_for_judge(
     }
     needs_spec = any(
         "spec" in str(c.get("category", "")).lower()
-        or "aicr-spec-auditor" in (c.get("corroborated_by") or [])
+        or "aicr-spec-auditor" in _coerce_str_list(c.get("corroborated_by"))
         for c in candidates
         if isinstance(c, dict)
     )
@@ -201,14 +218,15 @@ def prefilter_candidates(
     invalid_locations: list[dict[str, Any]] = []
 
     for raw in raw_items:
-        rel_file = to_posix(str(raw.get("file", "")).strip())
-        if not rel_file:
+        raw_rel = to_posix(str(raw.get("file", "")).strip())
+        if not raw_rel:
             invalid_locations.append({"reason": "missing file path", "raw": raw})
             continue
-        lines = _read_file_lines_safe(root, rel_file)
-        if lines is None:
-            invalid_locations.append({"reason": f"file does not exist: {rel_file}", "raw": raw})
+        resolved_pair = _resolve_and_read_file_lines_safe(root, raw_rel)
+        if resolved_pair is None:
+            invalid_locations.append({"reason": f"file does not exist: {raw_rel}", "raw": raw})
             continue
+        rel_file, lines = resolved_pair
         try:
             start_line = int(raw.get("start_line") or raw.get("line") or 0)
             end_line = int(raw.get("end_line") or start_line)
@@ -237,7 +255,7 @@ def prefilter_candidates(
         item["end_line"] = end_line
         item["verified_source_snippet"] = verified_snippet
         subagent = str(item.get("subagent_id") or "unknown")
-        item["corroborated_by"] = sorted(set([subagent] + list(item.get("corroborated_by") or [])))
+        item["corroborated_by"] = sorted(set([subagent] + _coerce_str_list(item.get("corroborated_by"))))
         valid_items.append(item)
 
     # Deduplicate overlapping suspicions
@@ -296,23 +314,26 @@ def prefilter_candidates(
         "candidates": surviving,
     }
 
-    if bundle_path and surviving:
-        resolved_bundle = bundle_path if bundle_path.is_absolute() else (root / bundle_path)
-        if resolved_bundle.is_file():
-            try:
-                bundle_data = json.loads(resolved_bundle.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(bundle_data, dict):
-                    judge_bundle = slice_bundle_for_judge(bundle_data, payload)
-                    judge_dest = root / REPORTS_DIR_REL / "bundles" / "aicr-judge.json"
-                    judge_dest.parent.mkdir(parents=True, exist_ok=True)
-                    judge_dest.write_text(
-                        json.dumps(judge_bundle, indent=2, ensure_ascii=False) + "\n",
-                        encoding="utf-8",
-                        newline="\n",
-                    )
-                    payload["judge_bundle_path"] = to_posix(judge_dest.relative_to(root))
-            except (OSError, ValueError):
-                pass
+    if bundle_path:
+        judge_dest = root / REPORTS_DIR_REL / "bundles" / "aicr-judge.json"
+        if not surviving:
+            judge_dest.unlink(missing_ok=True)
+        else:
+            resolved_bundle = bundle_path if bundle_path.is_absolute() else (root / bundle_path)
+            if resolved_bundle.is_file():
+                try:
+                    bundle_data = json.loads(resolved_bundle.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(bundle_data, dict):
+                        judge_bundle = slice_bundle_for_judge(bundle_data, payload)
+                        judge_dest.parent.mkdir(parents=True, exist_ok=True)
+                        judge_dest.write_text(
+                            json.dumps(judge_bundle, indent=2, ensure_ascii=False) + "\n",
+                            encoding="utf-8",
+                            newline="\n",
+                        )
+                        payload["judge_bundle_path"] = to_posix(judge_dest.relative_to(root))
+                except (OSError, ValueError):
+                    pass
 
     written: Path | None = None
     if out_path:
@@ -360,7 +381,11 @@ def _render_markdown(report: dict[str, Any], repo_root: Path) -> str:
         "## Coverage & Policy Provenance",
         f"- **Review Mode**: `{report.get('review_mode', 'diff')}`",
         f"- **Policy Source**: `{cov['policy_source']}`",
-        f"- **Changed Files**: {cov['changed_files_count']}",
+        (
+            f"- **Audited Files**: {cov['audited_files_count']}"
+            if report.get("review_mode") == "audit" and "audited_files_count" in cov
+            else f"- **Changed Files**: {cov['changed_files_count']}"
+        ),
         f"- **Inline Strong Signals**: {cov['inline_count']} (budget cap: {cov['max_inline_comments']})",
         f"- **Manual Confirmation (Collapsible)**: {cov['collapsible_count']}",
         f"- **Filtered (Falsified / Policy Dismissed / Low Confidence / Invalid Line)**: "
@@ -513,11 +538,12 @@ def render_report(
             falsified_count += 1
             continue
 
-        rel_file = to_posix(str(raw.get("file", "")).strip())
-        lines = _read_file_lines_safe(root, rel_file) if rel_file else None
-        if not rel_file or lines is None:
+        raw_rel = to_posix(str(raw.get("file", "")).strip())
+        resolved_pair = _resolve_and_read_file_lines_safe(root, raw_rel) if raw_rel else None
+        if not raw_rel or resolved_pair is None:
             invalid_location_count += 1
             continue
+        rel_file, lines = resolved_pair
         try:
             start_line = int(raw.get("start_line") or raw.get("line") or 0)
             end_line = int(raw.get("end_line") or start_line)
@@ -530,7 +556,7 @@ def render_report(
         end_line = max(start_line, min(end_line, len(lines)))
 
         # Final SEC-1 defense: always filter against base dismissed.md even if prefilter was bypassed
-        if _match_dismissed(policy, raw):
+        if _match_dismissed(policy, {**raw, "file": rel_file}):
             policy_filtered_count += 1
             continue
 
@@ -554,7 +580,7 @@ def render_report(
             "suggested_fix": str(raw.get("suggested_fix", "")),
             "falsification_notes": str(raw.get("falsification_notes", "")),
             "related_rule_id": raw.get("related_rule_id"),
-            "corroborated_by": list(raw.get("corroborated_by") or []),
+            "corroborated_by": _coerce_str_list(raw.get("corroborated_by")),
             "owners": policy.resolve_owners(rel_file),
         }
 
@@ -581,19 +607,47 @@ def render_report(
     has_p0_p1 = any(item["severity"] in ("P0", "P1") for item in inline_candidates)
     if has_p0_p1 or policy.policy_modified_in_diff:
         risk_level = "HIGH"
-    elif inline_candidates or collapsible:
+    elif inline_candidates or collapsible or failed_roles:
         risk_level = "MEDIUM"
     else:
         risk_level = "LOW"
 
     newly_resolved: list[dict[str, Any]] = []
-    if update_state and not is_audit:
+    if update_state and not is_audit and not failed_roles:
         _, newly_resolved = reconcile_open_findings(
             root,
             inline_candidates,
             head_sha=get_head_sha(root),
             max_retries=max_retries,
         )
+
+    audited_files_count: int | None = None
+    if is_audit and bundle_path:
+        resolved_b = bundle_path if bundle_path.is_absolute() else (root / bundle_path)
+        if resolved_b.is_file():
+            try:
+                bdata = json.loads(resolved_b.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(bdata, dict) and isinstance(bdata.get("audit_files"), list):
+                    audited_files_count = len(bdata["audit_files"])
+            except (OSError, ValueError):
+                pass
+
+    coverage_dict: dict[str, Any] = {
+        "policy_source": policy.policy_source,
+        "policy_modified_in_diff": policy.policy_modified_in_diff,
+        "changed_files_count": len(changes),
+        "inline_count": len(inline_comments),
+        "overflow_count": len(overflow_comments),
+        "collapsible_count": len(collapsible),
+        "max_inline_comments": max_inline,
+        "falsified_count": falsified_count,
+        "policy_filtered_count": policy_filtered_count,
+        "invalid_location_count": invalid_location_count,
+        "dropped_low_confidence_count": dropped_low_conf_count,
+        "failed_roles": dict(failed_roles or {}),
+    }
+    if audited_files_count is not None:
+        coverage_dict["audited_files_count"] = audited_files_count
 
     report: dict[str, Any] = {
         "version": 1,
@@ -604,20 +658,7 @@ def render_report(
         "head_sha": get_head_sha(root),
         "base_ref": resolved_base,
         "risk_level": risk_level,
-        "coverage": {
-            "policy_source": policy.policy_source,
-            "policy_modified_in_diff": policy.policy_modified_in_diff,
-            "changed_files_count": len(changes),
-            "inline_count": len(inline_comments),
-            "overflow_count": len(overflow_comments),
-            "collapsible_count": len(collapsible),
-            "max_inline_comments": max_inline,
-            "falsified_count": falsified_count,
-            "policy_filtered_count": policy_filtered_count,
-            "invalid_location_count": invalid_location_count,
-            "dropped_low_confidence_count": dropped_low_conf_count,
-            "failed_roles": dict(failed_roles or {}),
-        },
+        "coverage": coverage_dict,
         "inline_comments": inline_comments,
         "overflow_comments": overflow_comments,
         "collapsible_findings": collapsible,
