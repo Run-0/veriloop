@@ -99,3 +99,50 @@ def test_init_lite_then_nondestructive_upgrade_to_standard_and_team(tmp_path: Pa
     assert team_res.tier == "team"
     assert (repo / ".github/CODEOWNERS").is_file()
     assert detect_stacks(repo) == lite_res.detected_stacks
+
+
+def test_init_with_hook_refreshes_managed_hook_and_preserves_existing_tier(tmp_path: Path) -> None:
+    from veriloop.cli import main as cli_main
+
+    repo = init_git_repo(tmp_path / "upgrade_hook")
+    write_text(repo, "pyproject.toml", '[project]\nname = "demo"\n')
+
+    # Initialize at standard tier and simulate an older v0.2.0 veriloop pre-push hook + comments in profile.yaml
+    init_project(repo, tier="standard", with_hook=True)
+    profile_path = repo / ".veriloop/profile.yaml"
+    custom_profile = "# Keep my custom profile comment\n" + profile_path.read_text(encoding="utf-8")
+    profile_path.write_text(custom_profile, encoding="utf-8", newline="\n")
+
+    hook_path = repo / ".git/hooks/pre-push"
+    old_hook = (
+        "#!/usr/bin/env sh\n"
+        "# Installed by veriloop init --with-hook\n"
+        "veriloop check --fast\n"
+    )
+    hook_path.write_text(old_hook, encoding="utf-8", newline="\n")
+
+    # Running `veriloop init --with-hook` without --tier must preserve standard tier + comments AND upgrade hook
+    rc = cli_main(["init", "--with-hook", "--path", str(repo)])
+    assert rc == 0
+    assert profile_path.read_text(encoding="utf-8") == custom_profile
+    upgraded_hook = hook_path.read_text(encoding="utf-8")
+    assert "remote_sha" in upgraded_hook
+    assert 'veriloop check --fast --base "$remote_sha"' in upgraded_hook
+
+    # Running a second time is idempotent (hook reported in skipped, not updated)
+    second_res = init_project(repo, with_hook=True)
+    assert second_res.tier == "standard"
+    assert ".git/hooks/pre-push" not in second_res.updated
+    assert ".git/hooks/pre-push" in second_res.skipped
+
+    # User-authored custom hooks without the veriloop marker are never overwritten unless --force
+    custom_hook = "#!/usr/bin/env sh\n# Custom team hook\necho custom\n"
+    hook_path.write_text(custom_hook, encoding="utf-8", newline="\n")
+    custom_res = init_project(repo, with_hook=True)
+    assert ".git/hooks/pre-push" in custom_res.skipped
+    assert hook_path.read_text(encoding="utf-8") == custom_hook
+
+    # --force explicitly overwrites custom hook when requested
+    force_res = init_project(repo, with_hook=True, force=True)
+    assert ".git/hooks/pre-push" in force_res.updated
+    assert "remote_sha" in hook_path.read_text(encoding="utf-8")

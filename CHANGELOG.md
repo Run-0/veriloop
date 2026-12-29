@@ -2,6 +2,26 @@
 
 All notable changes to `veriloop` are documented in this file.
 
+## [0.2.1] - 2026-12-29
+
+### Added
+- **Intra-Module File Cycle Detection (`gate1_arch.py`, `config.py`)**: Detects file-level circular imports within the same architectural module (`arch:circular-file-dependency`, configurable via `detect_file_cycles` default `true` and `file_cycle_level` default `"WARNING"`), without duplicating cross-module cycles.
+- **Path-Only Pattern Rules (`pattern_engine.py`)**: Added `match_path_only: true` (and automatic handling for `\A` patterns) to flag prohibited paths across binaries, oversized (`>512KB`), and empty files at line 1 while ignoring deleted files.
+- **Non-Destructive Hook Refresh (`init_cmd.py`, `cli.py`)**: `veriloop init --with-hook` now refreshes outdated veriloop-managed `.git/hooks/pre-push` hooks in place (leaving custom user hooks untouched) and preserves existing `.veriloop/profile.yaml` `tier` when `--tier` is omitted.
+- **Exhaustive Judge Coverage Accounting (`synthesizer.py`, `cli.py`, `aicr-judge.md`)**: Stage 4 (`render`) verifies every Stage 2 prefiltered candidate ID (`prefiltered_count`, `missing_candidate_ids`, `--prefiltered` CLI option), flags missing candidates with risk `>= MEDIUM`, and uses a strict `verdict == "confirmed"` allowlist.
+
+### Fixed
+- **Direct-Push Base Resolution & POSIX `pre-push` Hook (`git_utils.py`, `pre-push.hook.tpl`)**: `resolve_base_ref()` now groups candidates by branch family (including slash-named branches like `release/v1` and offline remotes) to avoid `HEAD == base` empty diffs on unpushed direct commits without jumping to `HEAD~1`; `pre-push.hook.tpl` parses Git stdin `<local_ref> <local_sha> <remote_ref> <remote_sha>` tuples with CRLF safety and multi-ref/delete handling.
+- **AICR Bundling, Slicing & Resilience (`bundler.py`, `synthesizer.py`, `cross_model.py`, `cli.py`)**:
+  - Anchored slice/judge `bundles/` directories next to `--out` / `--bundle` with scoped stale cleanup; updated `--max-shard-chars` default to `60000`.
+  - Added per-build git ref caching, module-boundary Best-Fit Decreasing audit sharding, compact root `audit_files` index under `--split-roles`, conditional rule-auditor shard emission with `shared_audit_shards` fallback, auto-sharding for large contract-auditor slices, and explicit `truncated_files` metadata.
+  - Hardened `synthesize` against malformed/empty/non-UTF-8 JSON inputs (`malformed_input_files`, risk `>= MEDIUM`, preserving `review-state.json`); improved cross-category dedup via IoU + CJK/symbol semantic agreement and standardized the 10-value canonical `category` enum across all AICR prompts.
+  - Improved `cross_layer_peer_files` keyword-window extraction for files `>200` lines, added `guardrail_summary` and `merge_base`-aligned `diff_source` to module-reviewer slices, and preserved `last_reviewed_sha` when the working tree is dirty (`working_tree_dirty: true`).
+- **Pattern Engine, Hooks, Dismissals & Adapters (`pattern_engine.py`, `hooks_cmd.py`, `config.py`, `gate1_arch.py`, `gate4_contract.py`, `adapters/js_ts.py`, `pr_commenter.py`)**:
+  - Stripped HTML comments in `parse_dismissed_md()` so template examples are never parsed as active waivers; stripped Python AST docstrings under `strip_comments: true`; prevented trailing inline `veriloop-allow` comments from exempting the next line; hardened `preset:secrets` (`allow_marker: ""`) and `preset:silent-exceptions` test exclusions; surfaced relaxed-scope previews in `rules-check`.
+  - Extended pure-stdlib `hooks_cmd.py` to enforce project-configured `hard_deny_silent_edit` and `append_only_paths` (block and flow YAML) without adding PyYAML to the hook hot path.
+  - Fixed `first-init` / `working_tree` SEC-1 messaging across CLI, synthesizer, Gate 4, and PR comments; improved `_pattern_specificity` glob scoring; added multi-level `tsconfig` `extends` resolution with child `baseUrl` re-anchoring and `depcruise --ts-config`; eliminated self-dogfooding adapter import cycles; synced bilingual docs and `skills/aicr/SKILL.md`.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

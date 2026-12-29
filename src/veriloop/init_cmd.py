@@ -16,6 +16,7 @@ from veriloop.git_utils import list_top_level_dirs, list_tracked_and_untracked_f
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 VALID_TIERS = ("lite", "standard", "team")
+MANAGED_PRE_PUSH_MARKER = "# Installed by veriloop init --with-hook"
 
 
 @dataclass
@@ -153,21 +154,71 @@ def _upgrade_profile_tier(
         result.skipped.append(PROFILE_REL_PATH)
 
 
+def _read_existing_tier(repo_root: Path) -> str | None:
+    profile_path = repo_root / PROFILE_REL_PATH
+    if not profile_path.is_file():
+        return None
+    try:
+        data = yaml.safe_load(profile_path.read_text(encoding="utf-8", errors="replace"))
+    except yaml.YAMLError:
+        return None
+    if isinstance(data, dict):
+        existing = str(data.get("tier") or "").lower().strip()
+        if existing in VALID_TIERS:
+            return existing
+    return None
+
+
+def _sync_pre_push_hook(
+    repo_root: Path,
+    result: InitResult,
+    *,
+    force: bool = False,
+) -> None:
+    hook_rel = ".git/hooks/pre-push"
+    hook_path = repo_root / hook_rel
+    rendered = _render_template("pre-push.hook.tpl", {})
+
+    if not hook_path.exists() or force:
+        _write_if_missing(repo_root, hook_rel, rendered, result, force=force)
+    else:
+        existing = hook_path.read_text(encoding="utf-8", errors="replace")
+        header_lines = [line.strip() for line in existing.splitlines()[:5]]
+        if MANAGED_PRE_PUSH_MARKER in header_lines:
+            if existing.replace("\r\n", "\n") != rendered.replace("\r\n", "\n"):
+                hook_path.write_text(rendered, encoding="utf-8", newline="\n")
+                result.updated.append(hook_rel)
+            else:
+                result.skipped.append(hook_rel)
+        else:
+            result.skipped.append(hook_rel)
+
+    if hook_path.is_file():
+        try:
+            mode = hook_path.stat().st_mode
+            os.chmod(hook_path, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        except OSError:
+            pass
+
+
 def init_project(
     repo_root: Path,
     *,
-    tier: str = "lite",
+    tier: str | None = None,
     with_claude: bool = False,
     with_hook: bool = False,
     with_ci: bool = False,
     force: bool = False,
 ) -> InitResult:
     """Initialize or non-destructively upgrade a project's veriloop configuration."""
-    tier_norm = tier.lower().strip()
-    if tier_norm not in VALID_TIERS:
-        raise ValueError(f"Unsupported tier '{tier}'. Expected one of: {', '.join(VALID_TIERS)}")
-
     repo_root = repo_root.resolve()
+    if tier is None:
+        tier_norm = _read_existing_tier(repo_root) or "lite"
+    else:
+        tier_norm = tier.lower().strip()
+        if tier_norm not in VALID_TIERS:
+            raise ValueError(f"Unsupported tier '{tier}'. Expected one of: {', '.join(VALID_TIERS)}")
+
     files = list_tracked_and_untracked_files(repo_root)
     stacks = detect_stacks(repo_root, files)
     base_branch = resolve_base_ref(repo_root) or "main"
@@ -295,20 +346,6 @@ def init_project(
         )
 
     if with_hook and (repo_root / ".git").is_dir():
-        hook_rel = ".git/hooks/pre-push"
-        _write_if_missing(
-            repo_root,
-            hook_rel,
-            _render_template("pre-push.hook.tpl", {}),
-            result,
-            force=force,
-        )
-        hook_path = repo_root / hook_rel
-        if hook_path.is_file():
-            try:
-                mode = hook_path.stat().st_mode
-                os.chmod(hook_path, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-            except OSError:
-                pass
+        _sync_pre_push_hook(repo_root, result, force=force)
 
     return result

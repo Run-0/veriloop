@@ -315,9 +315,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     # init
     p_init = sub.add_parser("init", help="Initialize or upgrade .veriloop configuration.")
-    p_init.add_argument("--tier", choices=("lite", "standard", "team"), default="lite")
+    p_init.add_argument(
+        "--tier",
+        choices=("lite", "standard", "team"),
+        default=None,
+        help="Target tier (defaults to existing profile tier, or 'lite' on fresh init).",
+    )
     p_init.add_argument("--with-claude", action="store_true", help="Generate CLAUDE.md pointer.")
-    p_init.add_argument("--with-hook", action="store_true", help="Install .git/hooks/pre-push.")
+    p_init.add_argument(
+        "--with-hook",
+        action="store_true",
+        help="Install or refresh veriloop-managed .git/hooks/pre-push.",
+    )
     p_init.add_argument("--with-ci", action="store_true", help="Generate GitHub Actions workflow.")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing scaffold files.")
     p_init.add_argument("--path", default=".", help="Target project root directory.")
