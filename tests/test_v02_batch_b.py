@@ -332,3 +332,25 @@ scope_guard:
         {"version": 1, "scope_guard": {"file_size_ratchet": {"enabled": True, "level": "CRITICAL"}}}
     )
     assert any("file_size_ratchet.level" in w for w in bad_warns)
+
+
+def test_b4_match_glob_brace_alternation() -> None:
+    from veriloop.config import match_glob
+
+    assert match_glob("frontend/src/App.vue", "frontend/src/**/*.{vue,js,ts}")
+    assert match_glob("frontend/src/composables/useVideo.js", "frontend/src/**/*.{vue,js,ts}")
+    assert not match_glob("frontend/src/styles/app.css", "frontend/src/**/*.{vue,js,ts}")
+
+    assert match_glob("render-worker-node/server.mjs", "render-worker-node/*.{mjs,js,ts}")
+    assert not match_glob("render-worker-node/core/runner.mjs", "render-worker-node/*.{mjs,js,ts}")
+
+    # Nested brace groups
+    assert match_glob("apps/web/src/a.tsx", "{apps/{web,admin}/src/**,lib/*.{ts,tsx}}")
+    assert match_glob("lib/util.ts", "{apps/{web,admin}/src/**,lib/*.{ts,tsx}}")
+    assert not match_glob("apps/mobile/src/a.tsx", "{apps/{web,admin}/src/**,lib/*.{ts,tsx}}")
+
+    # Literal route params without comma & unclosed braces stay literal
+    assert match_glob("routes/{id}.ts", "routes/{id}.ts")
+    assert not match_glob("routes/123.ts", "routes/{id}.ts")
+    assert match_glob("weird/{a,b.ts", "weird/{a,b.ts")
+

@@ -533,13 +533,47 @@ def validate_architecture_dict(raw: dict[str, Any] | None) -> list[str]:
     return warnings
 
 
-@lru_cache(maxsize=512)
-def _compile_glob(pattern: str) -> re.Pattern[str]:
-    """Compile a POSIX glob pattern with reliable `**` (including zero-segment) matching."""
-    pat = to_posix(pattern)
+def _find_matching_brace(pat: str, start: int) -> tuple[int, list[str]] | None:
+    """Find matching `}` for `{...}` at `start` and split top-level comma alternatives."""
+    depth = 0
+    in_bracket = False
+    alts: list[str] = []
+    cur: list[str] = []
+    i = start
+    n = len(pat)
+    while i < n:
+        ch = pat[i]
+        if in_bracket:
+            cur.append(ch)
+            if ch == "]":
+                in_bracket = False
+        elif ch == "[":
+            in_bracket = True
+            cur.append(ch)
+        elif ch == "{":
+            if depth > 0:
+                cur.append(ch)
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                alts.append("".join(cur))
+                return (i, alts) if len(alts) >= 2 else None
+            cur.append(ch)
+        elif ch == "," and depth == 1:
+            alts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    return None
+
+
+def _glob_to_regex_body(pat: str) -> str:
+    """Translate a POSIX glob (including `**/` and `{a,b}` brace groups) into a regex fragment."""
     i = 0
     n = len(pat)
-    regex_parts: list[str] = ["^"]
+    regex_parts: list[str] = []
     while i < n:
         ch = pat[i]
         if ch == "*":
@@ -568,11 +602,27 @@ def _compile_glob(pattern: str) -> re.Pattern[str]:
                     inner = "^" + inner[1:]
                 regex_parts.append(f"[{inner}]")
                 i = end + 1
+        elif ch == "{":
+            brace = _find_matching_brace(pat, i)
+            if brace is None:
+                regex_parts.append(re.escape(ch))
+                i += 1
+            else:
+                end_idx, alts = brace
+                alt_regexes = [_glob_to_regex_body(alt) for alt in alts]
+                regex_parts.append("(?:" + "|".join(alt_regexes) + ")")
+                i = end_idx + 1
         else:
             regex_parts.append(re.escape(ch))
             i += 1
-    regex_parts.append("$")
-    return re.compile("".join(regex_parts))
+    return "".join(regex_parts)
+
+
+@lru_cache(maxsize=512)
+def _compile_glob(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX glob pattern with reliable `**` and `{a,b}` brace alternation matching."""
+    pat = to_posix(pattern)
+    return re.compile("^" + _glob_to_regex_body(pat) + "$")
 
 
 def match_glob(path: str, pattern: str) -> bool:
