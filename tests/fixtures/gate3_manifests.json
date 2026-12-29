@@ -55,6 +55,38 @@
       "head": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0\"\ntokio = \"1.40\"\n",
       "expect_new_substrings": ["tokio@1.40"],
       "expect_empty": false
+    },
+    {
+      "name": "cargo_toml_non_dependency_metadata_no_false_positive",
+      "file": "Cargo.toml",
+      "base": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0\"\n",
+      "head": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nhomepage = \"https://example.com\"\nrust-version = \"1.75\"\n\n[package.metadata.docs]\nall-features = true\n\n[dependencies]\nserde = \"1.0\"\n",
+      "expect_new_substrings": [],
+      "expect_empty": true
+    },
+    {
+      "name": "cargo_toml_dev_and_target_deps",
+      "file": "Cargo.toml",
+      "base": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0\"\n",
+      "head": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0\"\n\n[dev-dependencies]\ninsta = \"1.39\"\n\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n",
+      "expect_new_substrings": ["insta@1.39", "libc@0.2"],
+      "expect_empty": false
+    },
+    {
+      "name": "pom_xml_plugins_and_exclusions_no_false_positive",
+      "file": "pom.xml",
+      "base": "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <dependencies>\n    <dependency>\n      <groupId>org.slf4j</groupId>\n      <artifactId>slf4j-api</artifactId>\n    </dependency>\n  </dependencies>\n</project>\n",
+      "head": "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <dependencies>\n    <dependency>\n      <groupId>org.slf4j</groupId>\n      <artifactId>slf4j-api</artifactId>\n      <exclusions>\n        <exclusion>\n          <groupId>commons-logging</groupId>\n          <artifactId>commons-logging</artifactId>\n        </exclusion>\n      </exclusions>\n    </dependency>\n  </dependencies>\n  <build>\n    <plugins>\n      <plugin>\n        <groupId>org.apache.maven.plugins</groupId>\n        <artifactId>maven-compiler-plugin</artifactId>\n      </plugin>\n    </plugins>\n  </build>\n</project>\n",
+      "expect_new_substrings": [],
+      "expect_empty": true
+    },
+    {
+      "name": "pom_xml_new_dependency",
+      "file": "pom.xml",
+      "base": "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <dependencies>\n    <dependency>\n      <groupId>org.slf4j</groupId>\n      <artifactId>slf4j-api</artifactId>\n    </dependency>\n  </dependencies>\n</project>\n",
+      "head": "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <dependencies>\n    <dependency>\n      <groupId>org.slf4j</groupId>\n      <artifactId>slf4j-api</artifactId>\n    </dependency>\n    <dependency>\n      <groupId>org.jsoup</groupId>\n      <artifactId>jsoup</artifactId>\n    </dependency>\n  </dependencies>\n</project>\n",
+      "expect_new_substrings": ["org.jsoup:jsoup"],
+      "expect_empty": false
     }
   ]
 }

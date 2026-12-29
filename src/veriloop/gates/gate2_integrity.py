@@ -24,6 +24,8 @@ _ARCH_BRACKET_TAGS = ("[arch-change]", "[guardrail-update]")
 _ARCH_PR_LABELS = frozenset({"arch-change", "guardrail-update", "[arch-change]", "[guardrail-update]"})
 _TEST_BRACKET_TAGS = ("[test-update]",)
 _TEST_PR_LABELS = frozenset({"test-update", "[test-update]"})
+_APPEND_ONLY_BRACKET_TAGS = ("[append-only-override]",)
+_APPEND_ONLY_PR_LABELS = frozenset({"append-only-override", "[append-only-override]"})
 
 _ASSERTION_RE = re.compile(
     r"(?:\bassert\b|\bassertEqual\b|\bassertNotEqual\b|\bassertTrue\b|\bassertFalse\b|"
@@ -129,12 +131,18 @@ def run_gate2(
 
     has_arch_tag = _has_tag(text_sources, _ARCH_BRACKET_TAGS) or bool(pr_labels_lower & _ARCH_PR_LABELS)
     has_test_tag = _has_tag(text_sources, _TEST_BRACKET_TAGS) or bool(pr_labels_lower & _TEST_PR_LABELS)
+    has_append_only_tag = _has_tag(text_sources, _APPEND_ONLY_BRACKET_TAGS) or bool(
+        pr_labels_lower & _APPEND_ONLY_PR_LABELS
+    )
 
     hard_deny = policy.hard_deny_paths
     warn_on_edit = policy.warn_on_edit_paths
+    raw_append_only = (policy.architecture or {}).get("protected_paths", {}).get("append_only_paths") or []
+    append_only_paths = [str(p) for p in raw_append_only] if isinstance(raw_append_only, list) else []
 
     test_cfg = (policy.architecture or {}).get("test_integrity", {}) or {}
     test_enabled = bool(test_cfg.get("enabled", True))
+    block_deleted_tests = bool(test_cfg.get("block_deleted_tests_without_tag", True))
     test_globs = [str(g) for g in test_cfg.get("test_globs", [])] or list(DEFAULT_TEST_GLOBS)
     skip_markers = sorted(
         [str(m) for m in test_cfg.get("forbid_skip_markers", [])] or list(DEFAULT_FORBID_SKIP_MARKERS),
@@ -217,6 +225,68 @@ def run_gate2(
                 )
             )
 
+        # 1b. Append-only paths: disallow M/D/R on base-existing files without [append-only-override]
+        if append_only_paths and diff_file.status not in ("A", "?"):
+            matched_ao = match_any_glob(path, append_only_paths) or (
+                diff_file.old_path is not None and match_any_glob(diff_file.old_path, append_only_paths)
+            )
+            if matched_ao:
+                ao_dirty = is_dirty or (
+                    diff_file.old_path is not None and diff_file.old_path in dirty_paths
+                )
+                ao_target = (
+                    f"{diff_file.old_path} -> {path}"
+                    if diff_file.status == "R" and diff_file.old_path
+                    else path
+                )
+                if not ao_dirty and has_append_only_tag:
+                    findings.append(
+                        Finding(
+                            gate=gate_name,
+                            rule_id="integrity:append-only-override",
+                            level="WARNING",
+                            file=path,
+                            line=1,
+                            message=(
+                                f"Append-only file '{ao_target}' ({diff_file.status}) modified with "
+                                "explicit [append-only-override] intent tag."
+                            ),
+                            remediation_hint=(
+                                "Verify during human sign-off that altering this append-only artifact "
+                                "is safe for already-deployed consumers/environments."
+                            ),
+                            related_docs=[".veriloop/arch/architecture.yaml"],
+                            escalate_to_signoff=True,
+                            owners=owners,
+                        )
+                    )
+                else:
+                    ao_reason = (
+                        "Working tree has uncommitted edits to an append-only file "
+                        "(commit intent tags cannot excuse uncommitted edits)."
+                        if ao_dirty
+                        else "No committed [append-only-override] tag or exact `append-only-override` PR label found."
+                    )
+                    findings.append(
+                        Finding(
+                            gate=gate_name,
+                            rule_id="integrity:append-only-violation",
+                            level="ERROR",
+                            file=path,
+                            line=1,
+                            message=f"Append-only file '{ao_target}' cannot be modified/deleted/renamed. {ao_reason}",
+                            remediation_hint=(
+                                "Add a new versioned file instead of editing/deleting/renaming an existing "
+                                "append-only artifact. If an override is genuinely approved, commit with "
+                                "`[append-only-override]` (or add the `append-only-override` PR label); "
+                                "`[arch-change]` / `[guardrail-update]` do not override append-only paths."
+                            ),
+                            related_docs=[".veriloop/arch/architecture.yaml"],
+                            escalate_to_signoff=True,
+                            owners=owners,
+                        )
+                    )
+
         # Collect linter escape hatch additions across all non-doc files
         if not path.endswith(".md"):
             for lineno, line_text in diff_file.added_lines:
@@ -238,6 +308,23 @@ def run_gate2(
                         line=1,
                         message=f"Test file '{path}' deleted with [test-update] intent tag.",
                         remediation_hint="Confirm during sign-off that removed test coverage is replaced or obsolete.",
+                        escalate_to_signoff=True,
+                        owners=owners,
+                    )
+                )
+            elif not block_deleted_tests:
+                findings.append(
+                    Finding(
+                        gate=gate_name,
+                        rule_id="integrity:deleted-test-warning",
+                        level="WARNING",
+                        file=path,
+                        line=1,
+                        message=(
+                            f"Test file '{path}' was deleted without [test-update] tag "
+                            "(downgraded to WARNING per block_deleted_tests_without_tag=false)."
+                        ),
+                        remediation_hint="Confirm during sign-off that deleted test coverage is no longer needed.",
                         escalate_to_signoff=True,
                         owners=owners,
                     )

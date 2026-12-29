@@ -60,6 +60,23 @@ jobs:
               assert f"@{exact_tag}" in text, f"Missing @{exact_tag} pin reference in {doc}"
           print(f"Version consistency OK: {init_ver} (floating @{major_tag}, pinned @{exact_tag})")
 
+      - name: Verify packaged prompt parity (agents/ vs src/veriloop/prompts/)
+        shell: python
+        run: |
+          from pathlib import Path
+          agents_dir = Path("agents")
+          prompts_dir = Path("src/veriloop/prompts")
+          agent_files = sorted(p.name for p in agents_dir.glob("aicr-*.md"))
+          prompt_files = sorted(p.name for p in prompts_dir.glob("aicr-*.md"))
+          assert agent_files and agent_files == prompt_files, (
+              f"Prompt file set mismatch: agents={agent_files}, prompts={prompt_files}"
+          )
+          for name in agent_files:
+              a_bytes = (agents_dir / name).read_bytes()
+              p_bytes = (prompts_dir / name).read_bytes()
+              assert a_bytes == p_bytes, f"Prompt drift detected in {name}"
+          print(f"Prompt parity OK ({len(agent_files)} files)")
+
       - name: Dogfooding self-check with veriloop
         run: veriloop check --full --base HEAD
 

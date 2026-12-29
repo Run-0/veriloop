@@ -19,6 +19,8 @@ from veriloop.constants import (
     DEFAULT_TEST_GLOBS,
     DEFAULT_WARN_ON_EDIT_PATHS,
     DISMISSED_REL_PATH,
+    PATTERNS_DIR_REL,
+    PATTERNS_SINGLE_REL_PATH,
     PROFILE_REL_PATH,
     REPORTS_DIR_REL,
     RULES_INDEX_REL_PATH,
@@ -33,6 +35,7 @@ class ReviewConfig:
     quick_mode_max_files: int = 3
     read_policy_from_base: bool = True
     max_inline_comments: int = 10
+    audit_max_findings: int = 50
     confidence_inline_threshold: int = 80
     p0_p1_confidence_floor: int = 65
     confidence_collapse_floor: int = 50
@@ -70,6 +73,7 @@ class ProfileConfig:
                 "quick_mode_max_files": self.review.quick_mode_max_files,
                 "read_policy_from_base": self.review.read_policy_from_base,
                 "max_inline_comments": self.review.max_inline_comments,
+                "audit_max_findings": self.review.audit_max_findings,
                 "confidence_inline_threshold": self.review.confidence_inline_threshold,
                 "p0_p1_confidence_floor": self.review.p0_p1_confidence_floor,
                 "confidence_collapse_floor": self.review.confidence_collapse_floor,
@@ -95,6 +99,7 @@ _PROFILE_REVIEW_KEYS = frozenset(
         "quick_mode_max_files",
         "read_policy_from_base",
         "max_inline_comments",
+        "audit_max_findings",
         "confidence_inline_threshold",
         "p0_p1_confidence_floor",
         "confidence_collapse_floor",
@@ -116,11 +121,13 @@ _ARCH_TOP_KEYS = frozenset(
         "scope_guard",
         "contract_groups",
         "semgrep",
+        "fast_full_graph_max_source_files",
+        "path_aliases",
     }
 )
 _ARCH_SECTION_KEYS: dict[str, frozenset[str]] = {
     "project": frozenset({"name", "tier", "stacks"}),
-    "protected_paths": frozenset({"hard_deny_silent_edit", "warn_on_edit"}),
+    "protected_paths": frozenset({"hard_deny_silent_edit", "warn_on_edit", "append_only_paths"}),
     "test_integrity": frozenset(
         {
             "enabled",
@@ -136,10 +143,21 @@ _ARCH_SECTION_KEYS: dict[str, frozenset[str]] = {
             "max_lines_changed_warn",
             "max_unrelated_modules_warn",
             "flag_new_dependencies",
+            "file_size_ratchet",
         }
     ),
     "semgrep": frozenset({"enabled", "rule_dirs", "fail_on_severity"}),
 }
+_FILE_SIZE_RATCHET_KEYS = frozenset(
+    {
+        "enabled",
+        "level",
+        "max_new_file_lines",
+        "forbid_oversized_growth",
+        "include_globs",
+        "exclude_globs",
+    }
+)
 _ARCH_MODULE_KEYS = frozenset(
     {"name", "paths", "allow_imports_from", "forbid_imports_from", "adr", "description"}
 )
@@ -273,6 +291,13 @@ def validate_profile_dict(raw: dict[str, Any] | None) -> tuple[ProfileConfig, li
             warnings,
             min_value=1,
         ),
+        audit_max_findings=_coerce_int(
+            rev_dict.get("audit_max_findings"),
+            f"{PROFILE_REL_PATH}:review.audit_max_findings",
+            rev_def.audit_max_findings,
+            warnings,
+            min_value=1,
+        ),
         confidence_inline_threshold=_coerce_int(
             rev_dict.get("confidence_inline_threshold"),
             f"{PROFILE_REL_PATH}:review.confidence_inline_threshold",
@@ -395,6 +420,59 @@ def validate_architecture_dict(raw: dict[str, Any] | None) -> list[str]:
                     warnings,
                     min_value=1,
                 )
+        ratchet = scope_guard.get("file_size_ratchet")
+        if ratchet is not None:
+            if not isinstance(ratchet, dict):
+                warnings.append(
+                    f"{ARCH_REL_PATH}:scope_guard.file_size_ratchet: expected mapping, got {type(ratchet).__name__}."
+                )
+            else:
+                _check_unknown_keys(
+                    ratchet,
+                    _FILE_SIZE_RATCHET_KEYS,
+                    f"{ARCH_REL_PATH}:scope_guard.file_size_ratchet",
+                    warnings,
+                )
+                if "enabled" in ratchet:
+                    _coerce_bool(
+                        ratchet.get("enabled"),
+                        f"{ARCH_REL_PATH}:scope_guard.file_size_ratchet.enabled",
+                        False,
+                        warnings,
+                    )
+                if "forbid_oversized_growth" in ratchet:
+                    _coerce_bool(
+                        ratchet.get("forbid_oversized_growth"),
+                        f"{ARCH_REL_PATH}:scope_guard.file_size_ratchet.forbid_oversized_growth",
+                        True,
+                        warnings,
+                    )
+                if "max_new_file_lines" in ratchet:
+                    _coerce_int(
+                        ratchet.get("max_new_file_lines"),
+                        f"{ARCH_REL_PATH}:scope_guard.file_size_ratchet.max_new_file_lines",
+                        600,
+                        warnings,
+                        min_value=1,
+                    )
+                if "level" in ratchet and ratchet.get("level") is not None:
+                    lvl_raw = ratchet.get("level")
+                    if not isinstance(lvl_raw, str) or lvl_raw.strip().upper() not in ("ERROR", "WARNING"):
+                        warnings.append(
+                            f"{ARCH_REL_PATH}:scope_guard.file_size_ratchet.level: "
+                            f"invalid level {lvl_raw!r} (expected 'ERROR' or 'WARNING'); using 'ERROR'."
+                        )
+                for gkey in ("include_globs", "exclude_globs"):
+                    if gkey in ratchet and ratchet.get(gkey) is not None and not isinstance(ratchet.get(gkey), list):
+                        warnings.append(
+                            f"{ARCH_REL_PATH}:scope_guard.file_size_ratchet.{gkey}: expected list."
+                        )
+
+    prot = raw.get("protected_paths")
+    if isinstance(prot, dict):
+        ao = prot.get("append_only_paths")
+        if ao is not None and not isinstance(ao, list):
+            warnings.append(f"{ARCH_REL_PATH}:protected_paths.append_only_paths: expected list.")
     test_int = raw.get("test_integrity")
     if isinstance(test_int, dict) and "max_escape_hatch_additions" in test_int:
         _coerce_int(
@@ -435,6 +513,21 @@ def validate_architecture_dict(raw: dict[str, Any] | None) -> list[str]:
     if reg_dirs is not None and not isinstance(reg_dirs, list):
         warnings.append(
             f"{ARCH_REL_PATH}:registered_top_dirs: expected list, got {type(reg_dirs).__name__}."
+        )
+
+    if "fast_full_graph_max_source_files" in raw:
+        _coerce_int(
+            raw.get("fast_full_graph_max_source_files"),
+            f"{ARCH_REL_PATH}:fast_full_graph_max_source_files",
+            600,
+            warnings,
+            min_value=1,
+        )
+
+    path_aliases = raw.get("path_aliases")
+    if path_aliases is not None and not isinstance(path_aliases, dict):
+        warnings.append(
+            f"{ARCH_REL_PATH}:path_aliases: expected mapping, got {type(path_aliases).__name__}."
         )
 
     return warnings
@@ -766,8 +859,19 @@ def load_policy(
         policy_source = "working_tree (first-init)"
 
     # Detect SEC-1 warning: policy files modified in current diff
-    policy_files = {PROFILE_REL_PATH, ARCH_REL_PATH, RULES_INDEX_REL_PATH, DISMISSED_REL_PATH}
-    modified_policy = sorted(p for p in (changed_paths or set()) if to_posix(p) in policy_files)
+    policy_files = {
+        PROFILE_REL_PATH,
+        ARCH_REL_PATH,
+        RULES_INDEX_REL_PATH,
+        DISMISSED_REL_PATH,
+        PATTERNS_SINGLE_REL_PATH,
+    }
+    patterns_prefix = f"{PATTERNS_DIR_REL}/"
+    modified_policy = sorted(
+        p
+        for p in (changed_paths or set())
+        if to_posix(p) in policy_files or to_posix(p).startswith(patterns_prefix)
+    )
 
     # Load CODEOWNERS (for team tier routing slot)
     codeowners_path = profile_cfg.team.codeowners_path

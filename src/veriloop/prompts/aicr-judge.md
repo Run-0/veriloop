@@ -18,7 +18,7 @@ For EACH candidate in `prefiltered.json`, actively try to **disprove** it:
 2. **Upstream Safeguards**: Does an upstream caller, helper (e.g. input sanitizer), type constraint, or framework validator (`@Valid`, Pydantic, Zod) already make the trigger path impossible?
 3. **Latest Cross-File Fact**: For contract claims, verify the **latest** migration/schema/type file (e.g., check whether a later migration already widened `VARCHAR(32)`).
 4. **Intentional Design / ADR**: Is this behavior explicitly justified by an accepted ADR in `.veriloop/adr/`?
-5. **Diff Attribution**: Was this defect introduced or materially worsened by the current diff (rather than untouched legacy code)?
+5. **Diff / Audit Attribution**: In `diff` or `incremental` mode, verify the defect was introduced or materially worsened by the current diff (rather than untouched legacy code). In `audit` mode (`review_mode == "audit"`), skip diff-blame and instead verify it is a **concrete, reproducible correctness, security, concurrency, or resource defect** (not speculative style nitpicking).
 
 If ANY check disproves the suspicion, mark `"status": "falsified"` with concrete `falsification_notes`.
 

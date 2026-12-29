@@ -42,4 +42,4 @@ veriloop bundle --base main --spec spec.md
 - `gate-2-integrity` -> `[FAIL]` (`integrity:protected-path-edit` + `integrity:forbidden-skip-marker`)
 - `gate-3-scope` -> `[WARN]` (`scope:cross-module-spread`)
 - `gate-4-contract` -> `[WARN]` (`contract:cross-layer-drift`)
-- `gate-5-semgrep` -> `[SKIPPED]` (no custom Semgrep rules configured)
+- `gate-5-rules` -> `[SKIPPED]` (no custom pattern or Semgrep rules configured)

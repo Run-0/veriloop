@@ -25,7 +25,7 @@ flowchart LR
 
 - **`core`**: Shared primitives (`constants.py`, `config.py`, `context.py`, `git_utils.py`, `sarif.py`, `hooks_cmd.py`). `constants.py` and `hooks_cmd.py` are strictly **pure Python stdlib** (zero `PyYAML` import) so Antigravity hooks run in `<100ms` and fail open.
 - **`adapters`**: Pluggable `LanguageAdapter` protocol (`src/veriloop/adapters/base.py`) extracting module import graphs per language.
-- **`gates`**: Deterministic Gates 1–5 + `runner.py` orchestrating checks, timeouts, and JSON/SARIF reporting.
+- **`gates`**: Deterministic Gates 1–5 (`gate1_arch`..`gate5_semgrep`, native `pattern_engine.py`, `runner.py`) orchestrating checks, timeouts, and JSON/SARIF reporting.
 - **`review`**: Isolated context packer (`bundler.py`), two-stage deterministic prefilter & renderer (`synthesizer.py`), cross-model CLI runner (`cross_model.py`), and idempotent GitHub PR publisher (`pr_commenter.py`).
 - **`cli` / `init_cmd`**: Thin command-line dispatch, UTF-8 stdio handling, and non-destructive project scaffolding.
 
@@ -37,11 +37,11 @@ flowchart LR
 
 | ID | Guarantee | Problem It Solves |
 | :--- | :--- | :--- |
-| **`SEC-1`** | **Base-Branch Policy Reading** | Prevents an AI agent or untrusted PR from editing `.veriloop/profile.yaml`, `dismissed.md`, `architecture.yaml`, `semgrep/`, or `.github/workflows/` to exempt itself. Policies, `pitfalls/`, `adr/`, and Semgrep rules are loaded strictly from `<base>` via Git (`git show` / `git ls-tree`), with zero CLI bypass flags. |
+| **`SEC-1`** | **Base-Branch Policy Reading** | Prevents an AI agent or untrusted PR from editing `.veriloop/profile.yaml`, `dismissed.md`, `architecture.yaml`, `rules/patterns.yaml`, `patterns/`, `semgrep/`, or `.github/workflows/` to exempt itself. Policies, `pitfalls/`, `adr/`, pattern rules, and Semgrep rules are loaded strictly from `<base>` via Git (`git show` / `git ls-tree`), with zero CLI bypass flags. |
 | **`ISO-2`** | **Isolated Adversarial Falsification** | Eliminates confirmation bias and prompt injection. `veriloop bundle` isolates review context (plus unchanged cross-layer peer files); `synthesizer.py` validates real file/line existence, blocks path traversal (`.resolve()` + `is_relative_to()`), deduplicates, and filters base `dismissed.md`; an independent read-only `aicr-judge` then attempts to disprove candidate findings. Cross-model CLIs run with `shell=False` and package-bundled prompts only. |
 | **`SPEC-3`** | **Specification Compliance Audit** | Passing `--spec <file>` (or PR body) lets `aicr-spec-auditor` check for missing requirements, wrong error behavior, and stub/fake implementations — not just code style. |
 | **`RUN-4`** | **Smart Test Integrity + Runtime Signal** | Hard-blocks new `.skip` markers (ignoring comments and string literals) and unauthorized test deletions (`ERROR`), flags assertion weakening (`WARNING`), and captures bounded-timeout `--test-cmd` execution (killing the full process tree on timeout). |
-| **`ADP-5`** | **Reliable Language Adapters** | Prefers native AST / official toolchains (`python_ast`, `go list -json ./...`, system-`PATH` `depcruise`) with clean static fallbacks, and never executes untrusted repository `node_modules/.bin/` binaries. |
+| **`ADP-5`** | **Reliable Monorepo Language Adapters** | Auto-discovers nested Python project roots (isolated per root), multi-module `go.mod` directories, and nearest-ancestor `tsconfig.json` / `tsconfig.app.json` / `jsconfig.json` / `vite.config.*` aliases (plus `.vue`/`.svelte` `<script>` extraction) with zero JS execution and never runs repo `node_modules/.bin/` binaries. |
 | **`LOOP-6`** | **Auto-Fix Circuit Breaker & Incremental Review** | Caps automated fix retries (`max_auto_fix_retries: 3`) in `.veriloop/reports/review-state.json`, supports `--incremental` diff ranges from `last_reviewed_sha`, and validates PR diff hunks before posting inline comments (preventing GitHub HTTP 422 errors). |
 
 ---

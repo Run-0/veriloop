@@ -7,6 +7,7 @@ build-test template (`templates/archunit-guide.md.tpl`) via `--test-cmd`.
 
 from __future__ import annotations
 
+import posixpath
 import re
 from pathlib import Path
 
@@ -15,6 +16,70 @@ from veriloop.git_utils import to_posix
 
 _PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;?", re.MULTILINE)
 _IMPORT_RE = re.compile(r"^\s*import\s+(?:static\s+)?([A-Za-z0-9_.*]+)\s*;?", re.MULTILINE)
+
+
+def _strip_jvm_comments_preserving_lines(source: str) -> str:
+    """Remove `//` and `/* ... */` comments while preserving newlines and string/char literals."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    in_double = False
+    in_single = False
+    in_triple = False
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if in_triple:
+            if source[i : i + 3] == '"""':
+                out.append('"""')
+                i += 3
+                in_triple = False
+                continue
+            out.append(ch)
+            i += 1
+        elif in_double:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+        elif in_single:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+        else:
+            if ch == "/" and nxt == "/":
+                while i < n and source[i] != "\n":
+                    i += 1
+            elif ch == "/" and nxt == "*":
+                i += 2
+                while i < n:
+                    if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                        i += 2
+                        break
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            elif source[i : i + 3] == '"""':
+                in_triple = True
+                out.append('"""')
+                i += 3
+            else:
+                if ch == '"':
+                    in_double = True
+                elif ch == "'":
+                    in_single = True
+                out.append(ch)
+                i += 1
+    return "".join(out)
 
 
 class JavaKotlinAdapter:
@@ -47,10 +112,10 @@ class JavaKotlinAdapter:
             if not full.is_file():
                 continue
             try:
-                head = full.read_text(encoding="utf-8", errors="replace")[:4096]
+                head = full.read_text(encoding="utf-8", errors="replace")[:16384]
             except OSError:
                 continue
-            pm = _PACKAGE_RE.search(head)
+            pm = _PACKAGE_RE.search(_strip_jvm_comments_preserving_lines(head))
             if not pm:
                 continue
             pkg = pm.group(1).strip()
@@ -67,21 +132,28 @@ class JavaKotlinAdapter:
                 text = full.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            for m in _IMPORT_RE.finditer(text):
+            cleaned = _strip_jvm_comments_preserving_lines(text)
+            for m in _IMPORT_RE.finditer(cleaned):
                 imp = m.group(1).strip()
-                lineno = text.count("\n", 0, m.start(1)) + 1
+                lineno = cleaned.count("\n", 0, m.start(1)) + 1
                 if imp.endswith(".*"):
                     pkg_name = imp[:-2]
-                    for target_file in pkg_to_files.get(pkg_name, [])[:1]:
-                        if target_file != rel:
-                            edges.append(
-                                ImportEdge(
-                                    source_file=rel,
-                                    target_file=target_file,
-                                    line=lineno,
-                                    raw_import=imp,
-                                )
+                    seen_dirs: set[str] = set()
+                    for target_file in pkg_to_files.get(pkg_name, []):
+                        if target_file == rel:
+                            continue
+                        tdir = posixpath.dirname(target_file)
+                        if tdir in seen_dirs:
+                            continue
+                        seen_dirs.add(tdir)
+                        edges.append(
+                            ImportEdge(
+                                source_file=rel,
+                                target_file=target_file,
+                                line=lineno,
+                                raw_import=imp,
                             )
+                        )
                 else:
                     target_file = fqn_to_file.get(imp)
                     if not target_file and "." in imp:

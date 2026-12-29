@@ -11,6 +11,7 @@ from typing import Any
 
 from veriloop.config import PolicyBundle
 from veriloop.gates.base import Finding, GateResult
+from veriloop.gates.pattern_engine import run_pattern_engine
 from veriloop.git_utils import DiffFile, list_files_at_ref, read_file_at_ref, ref_exists, to_posix
 
 
@@ -40,7 +41,7 @@ def parse_semgrep_json(
         )
         findings.append(
             Finding(
-                gate="gate-5-semgrep",
+                gate="gate-5-rules",
                 rule_id=f"semgrep:{check_id}",
                 level=level,
                 file=rel_path,
@@ -99,52 +100,39 @@ def _collect_semgrep_rules(
     return rules, "working_tree"
 
 
-def run_gate5(
+def _run_semgrep_leg(
     repo_root: Path,
     policy: PolicyBundle,
     changes: list[DiffFile],
     *,
-    mode: str = "fast",
-) -> GateResult:
-    """Execute Gate 5 against `.veriloop/semgrep/*.yaml` rules (degrades cleanly if absent)."""
-    gate_name = "gate-5-semgrep"
+    mode: str,
+) -> tuple[list[Finding], dict[str, Any], str | None]:
+    """Run optional Semgrep custom rules; return `(findings, metadata, status_note)`."""
     sg_cfg = (policy.architecture or {}).get("semgrep", {}) or {}
     if sg_cfg.get("enabled") is False:
-        return GateResult(gate=gate_name, status="skipped", summary="Skipped (disabled in architecture.yaml).")
+        return [], {"semgrep_enabled": False, "rule_files": []}, None
 
     rule_dirs = [str(d) for d in sg_cfg.get("rule_dirs", [".veriloop/semgrep"])]
     rules, rule_source = _collect_semgrep_rules(repo_root, policy, rule_dirs)
     rule_rels = [rel for rel, _ in rules]
-
     if not rules:
-        return GateResult(
-            gate=gate_name,
-            status="skipped",
-            summary="Skipped (no custom Semgrep rules found under .veriloop/semgrep/).",
-            metadata={"rule_files": [], "rule_source": rule_source},
-        )
+        return [], {"rule_files": [], "rule_source": rule_source}, None
 
     semgrep_bin = shutil.which("semgrep")
     if not semgrep_bin:
-        return GateResult(
-            gate=gate_name,
-            status="skipped",
-            summary=(
-                f"Skipped ({len(rules)} custom rule file(s) found, but `semgrep` CLI is not installed; "
-                "install via `pipx install semgrep` or `brew install semgrep`)."
-            ),
-            metadata={"rule_files": rule_rels, "rule_source": rule_source, "semgrep_installed": False},
+        return (
+            [],
+            {"rule_files": rule_rels, "rule_source": rule_source, "semgrep_installed": False},
+            f"{len(rules)} Semgrep rule file(s) skipped (`semgrep` CLI not installed)",
         )
 
-    targets: list[str]
     if mode == "fast":
         targets = [c.path for c in changes if not c.is_deleted and (repo_root / c.path).is_file()]
         if not targets:
-            return GateResult(
-                gate=gate_name,
-                status="pass",
-                summary="No modified files to scan with Semgrep.",
-                metadata={"rule_files": rule_rels, "rule_source": rule_source, "semgrep_installed": True},
+            return (
+                [],
+                {"rule_files": rule_rels, "rule_source": rule_source, "semgrep_installed": True},
+                f"{len(rules)} Semgrep rule file(s) (0 modified files)",
             )
     else:
         targets = ["."]
@@ -185,22 +173,91 @@ def run_gate5(
             )
         payload = json.loads(res.stdout) if res.stdout.strip() else {}
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        return GateResult(
-            gate=gate_name,
-            status="skipped",
-            summary=f"Skipped (Semgrep execution failed gracefully: {exc}).",
-            metadata={"rule_files": rule_rels, "rule_source": rule_source, "semgrep_installed": True},
+        return (
+            [],
+            {"rule_files": rule_rels, "rule_source": rule_source, "semgrep_installed": True},
+            f"Semgrep skipped gracefully ({exc})",
         )
 
     fail_sevs = {str(s).upper() for s in sg_cfg.get("fail_on_severity", ["ERROR"])}
     findings = parse_semgrep_json(payload, policy, fail_on_severity=fail_sevs)
-    errors = sum(1 for f in findings if f.level == "ERROR")
-    warnings = sum(1 for f in findings if f.level == "WARNING")
+    return (
+        findings,
+        {"rule_files": rule_rels, "rule_source": rule_source, "semgrep_installed": True},
+        f"{len(rules)} Semgrep rule file(s)",
+    )
+
+
+def run_gate5(
+    repo_root: Path,
+    policy: PolicyBundle,
+    changes: list[DiffFile],
+    *,
+    mode: str = "fast",
+    all_files: list[str] | None = None,
+) -> GateResult:
+    """Execute Gate 5 (`gate-5-rules`): native zero-dep pattern rules + optional Semgrep."""
+    gate_name = "gate-5-rules"
+
+    pattern_findings, pattern_meta, pattern_warnings = run_pattern_engine(
+        repo_root, policy, changes, mode=mode, all_files=all_files
+    )
+    semgrep_findings, semgrep_meta, semgrep_note = _run_semgrep_leg(
+        repo_root, policy, changes, mode=mode
+    )
+
+    pending_cnt = int(pattern_meta.get("pending_working_tree_rule_files", 0))
+    pending_suffix = f" (+{pending_cnt} pending rule file(s) in working tree)" if pending_cnt > 0 else ""
+
+    has_patterns = int(pattern_meta.get("pattern_rule_count", 0)) > 0 or bool(
+        pattern_meta.get("pattern_rule_files")
+    )
+    has_semgrep = bool(semgrep_meta.get("rule_files"))
+
+    combined_meta: dict[str, Any] = {
+        **semgrep_meta,
+        **pattern_meta,
+        "config_warnings": pattern_warnings,
+    }
+
+    if not has_patterns and not has_semgrep:
+        return GateResult(
+            gate=gate_name,
+            status="skipped",
+            summary=f"Skipped (no pattern or Semgrep rules configured).{pending_suffix}",
+            metadata=combined_meta,
+        )
+
+    if not has_patterns and semgrep_meta.get("semgrep_installed") is False:
+        return GateResult(
+            gate=gate_name,
+            status="skipped",
+            summary=(
+                f"Skipped ({len(semgrep_meta.get('rule_files', []))} custom Semgrep rule file(s) found, "
+                f"but `semgrep` CLI is not installed; install via `pipx install semgrep` or `brew install semgrep`)."
+                f"{pending_suffix}"
+            ),
+            metadata=combined_meta,
+        )
+
+    all_findings = pattern_findings + semgrep_findings
+    errors = sum(1 for f in all_findings if f.level == "ERROR")
+    warnings = sum(1 for f in all_findings if f.level == "WARNING")
     status = "fail" if errors else ("warn" if warnings else "pass")
+
+    parts: list[str] = []
+    if has_patterns:
+        parts.append(
+            f"{pattern_meta['pattern_rule_count']} native pattern rule(s) "
+            f"from {len(pattern_meta['pattern_rule_files'])} file(s)"
+        )
+    if semgrep_note:
+        parts.append(semgrep_note)
+    engine_desc = " + ".join(parts) if parts else "rules"
     return GateResult(
         gate=gate_name,
         status=status,
-        findings=findings,
-        summary=f"Scanned with {len(rules)} Semgrep rule file(s): {errors} error(s), {warnings} warning(s).",
-        metadata={"rule_files": rule_rels, "rule_source": rule_source, "semgrep_installed": True},
+        findings=all_findings,
+        summary=f"Scanned with {engine_desc}: {errors} error(s), {warnings} warning(s).{pending_suffix}",
+        metadata=combined_meta,
     )

@@ -128,8 +128,8 @@ veriloop check --fast --base main
 ### 本地刚改了 `.veriloop/profile.yaml` 或 `.github/workflows/` 就被 Gate 2 拦住了
 这是故意设计的保护机制（`SEC-1`）：未提交的工作区改动永远不允许绕过受保护路径检查，防止 AI 悄悄削弱规则。人工确认无误后，在 Commit 信息里加上 `[guardrail-update]` 或 `[arch-change]` 提交后再运行 `veriloop check` 即可通过。
 
-### 输出里看到 `gate-1-architecture` 或 `gate-5-semgrep` 显示 `SKIPPED`
-完全正常。在 `lite` 档或尚未配置 `.veriloop/arch/architecture.yaml` / `.veriloop/semgrep/*.yaml` 时，对应门禁会自动跳过，不会拖累你的构建。
+### 输出里看到 `gate-1-architecture` 或 `gate-5-rules` 显示 `SKIPPED`
+完全正常。在 `lite` 档或尚未配置 `.veriloop/arch/architecture.yaml`、`.veriloop/rules/patterns.yaml` / `.veriloop/patterns/*.yaml` 或 `.veriloop/semgrep/*.yaml` 时，对应门禁会自动跳过，不会拖累你的构建。
 
 ### `--test-cmd` 超时（退出码 `124`）
 为防止测试进程卡死，`--test-cmd` 默认超时时间为 `600` 秒（超时会自动清理整个子进程树）。可通过 `--test-timeout 1200`、环境变量 `VERILOOP_TEST_TIMEOUT=1200` 或 `.veriloop/profile.yaml` 中的 `loop.test_cmd_timeout_sec` 调整。

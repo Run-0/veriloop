@@ -276,16 +276,16 @@ def test_gate3_manifest_fixture_regression_suite(
             for sub in case["expect_new_substrings"]:
                 assert sub in joined, f"Expected {sub!r} in {detected!r} for {case['name']}"
 
-    # Verify Python 3.10 fallback path (`tomllib=None`) passes EVERY pyproject.toml fixture cleanly
+    # Verify Python 3.10 fallback path (`tomllib=None`) passes EVERY pyproject.toml & Cargo.toml fixture
     monkeypatch.setattr("veriloop.gates.gate3_scope.tomllib", None)
     for case in fixtures["cases"]:
-        if case["file"] != "pyproject.toml":
+        if case["file"] not in ("pyproject.toml", "Cargo.toml"):
             continue
         repo_fb = init_git_repo(tmp_path / f"g3-py310-{case['name']}")
-        write_text(repo_fb, "pyproject.toml", case["base"])
+        write_text(repo_fb, case["file"], case["base"])
         git(repo_fb, "add", "-A")
         git(repo_fb, "commit", "-m", "base")
-        write_text(repo_fb, "pyproject.toml", case["head"])
+        write_text(repo_fb, case["file"], case["head"])
         diff_file = collect_changes(repo_fb, "main")[0]
         fb_deps = _extract_new_deps_from_diff(repo_fb, diff_file, "main")
         if case["expect_empty"]:

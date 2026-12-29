@@ -54,8 +54,8 @@ veriloop init --tier standard --with-claude --with-hook
 ### 本地两条命令即可跑通
 
 ```bash
-# 1. 打包隔离评审上下文（含 diff、基线分支规则、跨层对端源码与可选需求文档）
-veriloop bundle --base main --spec docs/spec.md --out .veriloop/reports/review-bundle.json
+# 1. 打包隔离评审上下文，并生成按角色裁剪的瘦身视图
+veriloop bundle --base main --split-roles --spec docs/spec.md --out .veriloop/reports/review-bundle.json
 
 # 2. 调用外部只读 CLI 执行审查 + 独立反向证伪裁判
 veriloop review \
@@ -64,6 +64,15 @@ veriloop review \
   --md .veriloop/reports/aicr-latest.md \
   --sarif .veriloop/reports/aicr-latest.sarif \
   --out .veriloop/reports/aicr-latest.json
+```
+
+### 存量老代码全量扫雷（`--audit` 模式）
+
+想对现有目录或核心模块做无 Diff 全量深审排雷，可使用 `--audit`（自动均衡分片、默认跳过测试与锁文件除非加 `--include-tests`、展示上限放宽至 `review.audit_max_findings` 且不污染 `review-state.json`）：
+
+```bash
+veriloop bundle --audit src/billing --base main --split-roles --out .veriloop/reports/review-bundle.json
+veriloop synthesize --stage render --inputs .veriloop/reports/judged.json --mode audit --base main --md .veriloop/reports/aicr-latest.md
 ```
 
 常见只读评审 CLI 示例：

@@ -148,10 +148,15 @@ def run_check(
     g2 = run_gate2(root, policy, changes, base_ref=resolved_base)
     g3 = run_gate3(root, policy, changes, base_ref=resolved_base)
     g4, contract_pairs = run_gate4(root, policy, changes, all_files=all_files)
-    g5 = run_gate5(root, policy, changes, mode=mode)
+    g5 = run_gate5(root, policy, changes, mode=mode, all_files=all_files)
 
     effective_timeout = _resolve_test_timeout(test_timeout, policy.profile_cfg.loop.test_cmd_timeout_sec)
     test_summary = _run_test_command(root, test_cmd, timeout_sec=effective_timeout) if test_cmd else None
+
+    combined_config_warnings = list(policy.config_warnings)
+    for w in g5.metadata.get("config_warnings", []) or []:
+        if w not in combined_config_warnings:
+            combined_config_warnings.append(str(w))
 
     report = CheckReport(
         tier=policy.tier,
@@ -164,7 +169,7 @@ def run_check(
         gates=[g1, g2, g3, g4, g5],
         contract_pairs=contract_pairs,
         test_run_summary=test_summary,
-        config_warnings=list(policy.config_warnings),
+        config_warnings=combined_config_warnings,
     )
 
     report_payload = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)

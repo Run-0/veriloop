@@ -60,13 +60,34 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_bundle(args: argparse.Namespace) -> int:
-    from veriloop.review.bundler import build_bundle
+    from veriloop.review.bundler import build_audit_bundle, build_bundle
+
+    if args.audit:
+        bundle, written, shards = build_audit_bundle(
+            Path(args.path) if args.path else None,
+            list(args.audit),
+            base=args.base,
+            spec_path=Path(args.spec) if args.spec else None,
+            max_shard_files=args.max_shard_files,
+            max_shard_chars=args.max_shard_chars,
+            include_tests=args.include_tests,
+            split_roles=args.split_roles,
+            out_path=Path(args.out) if args.out else None,
+        )
+        print(f"Audit bundle written to: {written}")
+        print(
+            f"Mode: audit | Policy: {bundle['policy']['policy_source']} | "
+            f"Files: {len(bundle['audit_files'])} | Shards: {len(shards)} | "
+            f"Cross-layer peers: {len(bundle['cross_layer_peer_files'])}"
+        )
+        return 0
 
     bundle, written = build_bundle(
         Path(args.path) if args.path else None,
         base=args.base,
         spec_path=Path(args.spec) if args.spec else None,
         incremental=args.incremental,
+        split_roles=args.split_roles,
         out_path=Path(args.out) if args.out else None,
     )
     print(f"Bundle written to: {written}")
@@ -75,6 +96,9 @@ def _cmd_bundle(args: argparse.Namespace) -> int:
         f"Changed: {len(bundle['changed_files'])} | Quick-eligible: {bundle['quick_mode_eligible']} | "
         f"Cross-layer peers: {len(bundle['cross_layer_peer_files'])}"
     )
+    if bundle.get("role_bundles"):
+        total_slices = sum(len(v) for v in bundle["role_bundles"].values())
+        print(f"Role slices written: {total_slices} file(s) under .veriloop/reports/bundles/")
     if bundle["policy"]["policy_modified_in_diff"]:
         print(
             "WARNING [SEC-1]: Policy file modified in current diff; bundle loaded base policy."
@@ -87,10 +111,13 @@ def _cmd_synthesize(args: argparse.Namespace) -> int:
 
     input_paths = [Path(p) for p in args.inputs]
     repo = Path(args.path) if args.path else None
+    bundle_p = Path(args.bundle) if args.bundle else None
 
     if args.stage == "prefilter":
         out_path = Path(args.out) if args.out else None
-        payload, written = prefilter_candidates(repo, input_paths, base=args.base, out_path=out_path)
+        payload, written = prefilter_candidates(
+            repo, input_paths, base=args.base, out_path=out_path, bundle_path=bundle_p
+        )
         stats = payload["stats"]
         print(
             f"Prefilter complete | policy={payload['policy_source']} | "
@@ -98,6 +125,8 @@ def _cmd_synthesize(args: argparse.Namespace) -> int:
             f"(invalid_loc={stats['invalid_location_count']}, deduped={stats['deduped_merged_count']}, "
             f"policy_filtered={stats['policy_filtered_count']})"
         )
+        if payload.get("judge_bundle_path"):
+            print(f"Judge bundle: {payload['judge_bundle_path']}")
         if written:
             print(f"Written: {written}")
         return 0
@@ -110,12 +139,15 @@ def _cmd_synthesize(args: argparse.Namespace) -> int:
         sarif_path=Path(args.sarif) if args.sarif else None,
         out_json_path=Path(args.out) if args.out else None,
         update_state=not args.no_state_update,
+        review_mode=args.mode,
+        bundle_path=bundle_p,
     )
     cov = report["coverage"]
     print(
-        f"Synthesis rendered | risk={report['risk_level']} | policy={cov['policy_source']} | "
-        f"inline={cov['inline_count']} | collapsible={cov['collapsible_count']} | "
-        f"falsified={cov['falsified_count']} | policy_filtered={cov['policy_filtered_count']}"
+        f"Synthesis rendered | mode={report['review_mode']} | risk={report['risk_level']} | "
+        f"policy={cov['policy_source']} | inline={cov['inline_count']} | "
+        f"collapsible={cov['collapsible_count']} | falsified={cov['falsified_count']} | "
+        f"policy_filtered={cov['policy_filtered_count']}"
     )
     return 0
 
@@ -178,6 +210,65 @@ def _cmd_pr_comment(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_rules_check(args: argparse.Namespace) -> int:
+    from veriloop.config import load_policy
+    from veriloop.gates.pattern_engine import run_pattern_engine
+    from veriloop.git_utils import find_repo_root, list_tracked_and_untracked_files, to_posix
+
+    root = find_repo_root(Path(args.path) if args.path else None)
+    policy = load_policy(root, base_ref=None)
+    all_files = list_tracked_and_untracked_files(root)
+
+    target_files: list[str]
+    if args.paths:
+        selected: set[str] = set()
+        for raw_p in args.paths:
+            candidate = Path(raw_p)
+            full = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+            try:
+                rel = to_posix(full.relative_to(root.resolve()))
+            except ValueError:
+                rel = to_posix(raw_p)
+            if full.is_file():
+                selected.add(rel)
+            elif full.is_dir():
+                prefix = f"{rel}/" if rel and rel != "." else ""
+                for f in all_files:
+                    if not prefix or f.startswith(prefix):
+                        selected.add(f)
+            else:
+                selected.add(rel)
+        target_files = sorted(selected)
+    else:
+        target_files = all_files
+
+    findings, meta, warnings = run_pattern_engine(
+        root,
+        policy,
+        [],
+        mode="full",
+        all_files=all_files,
+        use_working_tree=True,
+        explicit_paths=target_files,
+    )
+    print(
+        f"veriloop rules-check (read-only preview) | files={len(target_files)} | "
+        f"rule_files={len(meta['pattern_rule_files'])} | rules={meta['pattern_rule_count']}"
+    )
+    for w in warnings:
+        print(f"WARNING [CONFIG]: {w}")
+    for f in findings:
+        print(f"  - [{f.level}] {f.rule_id} @ {f.file}:{f.line}")
+        print(f"      {f.message}")
+    errors = sum(1 for f in findings if f.level == "ERROR")
+    warns = sum(1 for f in findings if f.level == "WARNING")
+    print(
+        f"Preview result: {errors} error(s), {warns} warning(s), {len(warnings)} config warning(s) "
+        "(read-only; no guardrail report written)."
+    )
+    return 1 if (errors > 0 or warnings) else 0
+
+
 def _cmd_hook(args: argparse.Namespace) -> int:
     from veriloop.hooks_cmd import run_hook
 
@@ -225,6 +316,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_bundle.add_argument("--base", default=None, help="Base Git ref.")
     p_bundle.add_argument("--spec", default=None, help="Optional requirement/spec markdown file.")
     p_bundle.add_argument("--incremental", action="store_true", help="Review only changes since last_reviewed_sha.")
+    p_bundle.add_argument(
+        "--split-roles",
+        action="store_true",
+        help="Write lean per-role JSON slices under .veriloop/reports/bundles/.",
+    )
+    p_bundle.add_argument(
+        "--audit",
+        nargs="+",
+        default=None,
+        help="Full-module audit mode targeting one or more repo paths (generates balanced shards).",
+    )
+    p_bundle.add_argument(
+        "--max-shard-files",
+        type=int,
+        default=6,
+        help="Maximum source files per audit shard (default: 6).",
+    )
+    p_bundle.add_argument(
+        "--max-shard-chars",
+        type=int,
+        default=35000,
+        help="Maximum character budget per audit shard (default: 35000).",
+    )
+    p_bundle.add_argument(
+        "--include-tests",
+        action="store_true",
+        help="Include test files when scanning directories in --audit mode.",
+    )
     p_bundle.add_argument("--out", default=None, help="Output JSON bundle path.")
     p_bundle.add_argument("--path", default=None, help="Repository path.")
     p_bundle.set_defaults(func=_cmd_bundle)
@@ -234,6 +353,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_syn.add_argument("--stage", choices=("prefilter", "render"), required=True)
     p_syn.add_argument("--inputs", nargs="+", required=True, help="JSON files or directories of findings.")
     p_syn.add_argument("--base", default=None, help="Base Git ref for SEC-1 dismissed filtering.")
+    p_syn.add_argument(
+        "--bundle",
+        default=None,
+        help="Optional review-bundle.json path (emits lean aicr-judge.json in prefilter; supplies trusted review_mode in render).",
+    )
+    p_syn.add_argument(
+        "--mode",
+        choices=("diff", "audit"),
+        default=None,
+        help="Explicit review mode for render stage (overrides bundle review_mode; audit skips state update & uses audit_max_findings).",
+    )
     p_syn.add_argument("--md", default=None, help="Output Markdown report path (render stage).")
     p_syn.add_argument("--sarif", default=None, help="Output SARIF 2.1.0 path (render stage).")
     p_syn.add_argument("--out", default=None, help="Output JSON path.")
@@ -270,6 +400,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--dry-run", action="store_true", help="Print GitHub API payload without publishing.")
     p_pr.add_argument("--path", default=None, help="Repository path.")
     p_pr.set_defaults(func=_cmd_pr_comment)
+
+    # rules-check (read-only local preview for working-tree pattern rules)
+    p_rc = sub.add_parser(
+        "rules-check",
+        help="Validate working-tree pattern rules and preview matches (read-only; never writes reports).",
+    )
+    p_rc.add_argument(
+        "--paths",
+        nargs="+",
+        default=None,
+        help="Optional repo-relative files or directories to scan (defaults to all repository files).",
+    )
+    p_rc.add_argument("--path", default=None, help="Repository path (defaults to cwd).")
+    p_rc.set_defaults(func=_cmd_rules_check)
 
     # hook
     p_hook = sub.add_parser("hook", help="Antigravity lifecycle hook handler (fast stdlib path).")

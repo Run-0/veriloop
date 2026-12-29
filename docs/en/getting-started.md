@@ -128,8 +128,8 @@ Your repo either uses `master` (or another default branch) or is a shallow Git c
 ### Gate 2 blocks my local uncommitted edit to `.veriloop/profile.yaml` or `.github/workflows/`
 This is intentional (`SEC-1` protection) — uncommitted working-tree edits to protected policy/CI files always fail local checks so an AI agent cannot silently weaken rules. Once you've reviewed the change, commit it with `[guardrail-update]` or `[arch-change]` in the commit message and re-run `veriloop check`.
 
-### `veriloop check` says `gate-1-architecture` or `gate-5-semgrep` is `SKIPPED`
-Totally normal in `lite` tier or when you haven't defined module boundaries (`.veriloop/arch/architecture.yaml`) or custom Semgrep rules (`.veriloop/semgrep/*.yaml`) yet. Unconfigured gates never fail your build.
+### `veriloop check` says `gate-1-architecture` or `gate-5-rules` is `SKIPPED`
+Totally normal in `lite` tier or when you haven't defined module boundaries (`.veriloop/arch/architecture.yaml`) or custom pattern/Semgrep rules (`.veriloop/rules/patterns.yaml`, `.veriloop/patterns/*.yaml`, or `.veriloop/semgrep/*.yaml`) yet. Unconfigured gates never fail your build.
 
 ### `--test-cmd` timed out (exit code `124`)
 `--test-cmd` defaults to a `600`-second timeout to prevent hung test runners. Override it via `--test-timeout 1200`, environment variable `VERILOOP_TEST_TIMEOUT=1200`, or `loop.test_cmd_timeout_sec` in `.veriloop/profile.yaml`.

@@ -8,19 +8,41 @@ from pathlib import Path
 from veriloop.adapters.base import AdapterScanResult, ImportEdge
 from veriloop.git_utils import to_posix
 
+_PY_ROOT_MARKERS: frozenset[str] = frozenset({"pyproject.toml", "setup.py", "setup.cfg"})
+_PY_SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", ".venv", "venv", "node_modules", "dist", "build", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"}
+)
 
-def _build_python_module_index(all_repo_files: list[str]) -> dict[str, str]:
-    """Map dotted Python module names to repo-relative POSIX paths.
 
-    Supports both flat root packages (`backend/domain/badge.py` -> `backend.domain.badge`)
-    and `src/` layouts (`src/veriloop/config.py` -> `veriloop.config`).
-    """
+def _discover_python_roots(all_repo_files: list[str]) -> list[str]:
+    """Discover repo-relative Python project root directories (deepest first, always includes `""`)."""
+    roots: set[str] = {""}
+    for rel in all_repo_files:
+        posix = to_posix(rel)
+        parts = posix.split("/")
+        if parts[-1] not in _PY_ROOT_MARKERS:
+            continue
+        if any(seg in _PY_SKIP_DIRS for seg in parts[:-1]):
+            continue
+        roots.add("/".join(parts[:-1]))
+    return sorted(roots, key=lambda r: (len(r.split("/")) if r else 0, r), reverse=True)
+
+
+def _build_python_module_index_for_root(all_repo_files: list[str], root_dir: str) -> dict[str, str]:
+    """Map dotted Python module names to repo-relative POSIX paths scoped to `root_dir`."""
     index: dict[str, str] = {}
+    prefix = f"{root_dir}/" if root_dir else ""
     for rel in all_repo_files:
         posix = to_posix(rel)
         if not posix.endswith(".py"):
             continue
-        parts = posix[:-3].split("/")
+        if prefix:
+            if not posix.startswith(prefix):
+                continue
+            inner = posix[len(prefix) :]
+        else:
+            inner = posix
+        parts = inner[:-3].split("/")
         candidates: list[list[str]] = [parts]
         if len(parts) > 1 and parts[0] == "src":
             candidates.append(parts[1:])
@@ -37,9 +59,24 @@ def _build_python_module_index(all_repo_files: list[str]) -> dict[str, str]:
     return index
 
 
-def _module_prefix_for_file(rel_path: str) -> list[str]:
-    """Return package parts for a Python source file (handles `src/` prefix)."""
+def _build_python_module_index(all_repo_files: list[str]) -> dict[str, str]:
+    """Backward-compatible repo-root Python module index."""
+    return _build_python_module_index_for_root(all_repo_files, "")
+
+
+def _nearest_python_root(rel_path: str, roots_deepest_first: list[str]) -> str:
     posix = to_posix(rel_path)
+    for root in roots_deepest_first:
+        if not root or posix.startswith(f"{root}/"):
+            return root
+    return ""
+
+
+def _module_prefix_for_file(rel_path: str, root_dir: str = "") -> list[str]:
+    """Return package parts for a Python source file relative to its Python project root."""
+    posix = to_posix(rel_path)
+    if root_dir and posix.startswith(f"{root_dir}/"):
+        posix = posix[len(root_dir) + 1 :]
     parts = posix[:-3].split("/")
     if len(parts) > 1 and parts[0] == "src":
         parts = parts[1:]
@@ -59,8 +96,23 @@ def _resolve_dotted(dotted: str, module_index: dict[str, str]) -> str | None:
     return None
 
 
+def _resolve_in_scope(
+    dotted: str,
+    local_index: dict[str, str],
+    repo_index: dict[str, str],
+    *,
+    allow_repo_fallback: bool,
+) -> str | None:
+    found = _resolve_dotted(dotted, local_index)
+    if found:
+        return found
+    if allow_repo_fallback and local_index is not repo_index:
+        return _resolve_dotted(dotted, repo_index)
+    return None
+
+
 class PythonAstAdapter:
-    """Extract Python import edges using stdlib `ast`."""
+    """Extract Python import edges using stdlib `ast` with Monorepo project-root isolation."""
 
     name = "python_ast"
     extensions = (".py",)
@@ -78,7 +130,11 @@ class PythonAstAdapter:
         if not py_targets:
             return AdapterScanResult(adapter_name=self.name, mode="skipped")
 
-        module_index = _build_python_module_index(all_repo_files)
+        roots_deepest_first = _discover_python_roots(all_repo_files)
+        root_indices: dict[str, dict[str, str]] = {
+            r: _build_python_module_index_for_root(all_repo_files, r) for r in roots_deepest_first
+        }
+        repo_index = root_indices[""]
         edges: list[ImportEdge] = []
         notes: list[str] = []
 
@@ -93,12 +149,16 @@ class PythonAstAdapter:
                 notes.append(f"Skipped unparseable Python file {rel}: {exc.msg}")
                 continue
 
-            pkg_parts = _module_prefix_for_file(rel)
+            owner_root = _nearest_python_root(rel, roots_deepest_first)
+            local_index = root_indices[owner_root]
+            pkg_parts = _module_prefix_for_file(rel, owner_root)
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        resolved = _resolve_dotted(alias.name, module_index)
+                        resolved = _resolve_in_scope(
+                            alias.name, local_index, repo_index, allow_repo_fallback=True
+                        )
                         if resolved and resolved != rel:
                             edges.append(
                                 ImportEdge(
@@ -110,6 +170,7 @@ class PythonAstAdapter:
                             )
                 elif isinstance(node, ast.ImportFrom):
                     level = node.level or 0
+                    allow_fallback = level == 0
                     base_parts: list[str]
                     if level > 0:
                         # level=1 -> current package; level=2 -> parent package, etc.
@@ -129,7 +190,9 @@ class PythonAstAdapter:
                         if alias.name == "*":
                             continue
                         sub_dotted = f"{mod_dotted}.{alias.name}" if mod_dotted else alias.name
-                        resolved = _resolve_dotted(sub_dotted, module_index)
+                        resolved = _resolve_in_scope(
+                            sub_dotted, local_index, repo_index, allow_repo_fallback=allow_fallback
+                        )
                         if resolved and resolved != rel:
                             matched_any = True
                             edges.append(
@@ -141,7 +204,9 @@ class PythonAstAdapter:
                                 )
                             )
                     if not matched_any and mod_dotted:
-                        resolved = _resolve_dotted(mod_dotted, module_index)
+                        resolved = _resolve_in_scope(
+                            mod_dotted, local_index, repo_index, allow_repo_fallback=allow_fallback
+                        )
                         if resolved and resolved != rel:
                             edges.append(
                                 ImportEdge(

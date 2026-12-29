@@ -16,7 +16,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: Run-0/veriloop@v0 # or pin exact release tag: Run-0/veriloop@v0.1.1
+      - uses: Run-0/veriloop@v0 # or pin exact release tag: Run-0/veriloop@v0.2.0
         with:
           mode: full
           base: origin/${{ github.base_ref }}

@@ -117,20 +117,47 @@ def run_gate1(
             metadata=metadata,
         )
 
+    adapters = get_registered_adapters()
+    supported_exts = tuple(ext for a in adapters for ext in a.extensions)
+    source_file_count = (
+        sum(1 for f in repo_files if to_posix(f).endswith(supported_exts))
+        if supported_exts
+        else len(repo_files)
+    )
+    raw_graph_limit = arch.get("fast_full_graph_max_source_files", 600)
+    try:
+        fast_full_graph_max = (
+            600 if isinstance(raw_graph_limit, bool) else max(1, int(raw_graph_limit))
+        )
+    except (TypeError, ValueError):
+        fast_full_graph_max = 600
+
+    raw_aliases = arch.get("path_aliases")
+    path_aliases: dict[str, str] = {}
+    if isinstance(raw_aliases, dict):
+        for k, v in raw_aliases.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                path_aliases[k.strip()] = v.strip()
+
     changed_existing = [c.path for c in changes if not c.is_deleted and (repo_root / c.path).is_file()]
-    # In fast mode scan full repo for small/medium projects (<=300 source files) so cycles are caught,
+    # In fast mode scan full repo for small/medium projects (<=600 source files) so cycles are caught,
     # while only flagging boundary errors on changed files unless mode == 'full'.
-    scan_all_for_graph = mode == "full" or len(repo_files) <= 300
+    scan_all_for_graph = mode == "full" or source_file_count <= fast_full_graph_max
     scan_targets = repo_files if scan_all_for_graph else changed_existing
     report_scope = set(repo_files) if mode == "full" else set(changed_existing)
 
     module_graph: dict[str, set[str]] = defaultdict(set)
     edges_by_pair: dict[tuple[str, str], list[tuple[str, int, str]]] = defaultdict(list)
 
-    for adapter in get_registered_adapters():
+    for adapter in adapters:
         if not adapter.supports(scan_targets):
             continue
-        scan_res = adapter.extract_imports(repo_root, scan_targets, repo_files)
+        if path_aliases and getattr(adapter, "supports_path_aliases", False):
+            scan_res = adapter.extract_imports(
+                repo_root, scan_targets, repo_files, path_aliases=path_aliases
+            )
+        else:
+            scan_res = adapter.extract_imports(repo_root, scan_targets, repo_files)
         metadata["adapters"].append(
             {
                 "name": scan_res.adapter_name,
@@ -152,17 +179,35 @@ def run_gate1(
             module_graph[src_name].add(dst_name)
             edges_by_pair[(src_name, dst_name)].append((edge.source_file, edge.line, edge.raw_import))
 
-            allowed = {str(a) for a in src_mod.get("allow_imports_from", [])}
-            if dst_name not in allowed and edge.source_file in report_scope:
+            allow_raw = src_mod.get("allow_imports_from")
+            forbid_raw = src_mod.get("forbid_imports_from")
+            allow_set = {str(a) for a in allow_raw} if isinstance(allow_raw, list) else None
+            forbid_set = {str(f) for f in forbid_raw} if isinstance(forbid_raw, list) else set()
+
+            is_forbidden = dst_name in forbid_set
+            is_not_allowed = allow_set is not None and dst_name not in allow_set
+            if (is_forbidden or is_not_allowed) and edge.source_file in report_scope:
                 related = [ARCH_REL_PATH]
                 adr_doc = src_mod.get("adr")
                 if isinstance(adr_doc, str) and adr_doc.strip():
                     related.append(adr_doc.strip())
                 adr_hint = f" See {adr_doc} and {ARCH_REL_PATH}." if adr_doc else f" See {ARCH_REL_PATH}."
+                if is_forbidden:
+                    rule_id = f"arch:forbid-{src_name}-to-{dst_name}"
+                    hint = (
+                        f"Remove or invert the forbidden dependency from '{src_name}' to '{dst_name}' "
+                        f"via an interface/port or shared module.{adr_hint}"
+                    )
+                else:
+                    rule_id = f"arch:no-{src_name}-to-{dst_name}"
+                    hint = (
+                        f"Invert the dependency using an interface/port in '{src_name}' or move shared "
+                        f"logic to an allowed module ({', '.join(sorted(allow_set or set())) or 'none'}).{adr_hint}"
+                    )
                 findings.append(
                     Finding(
                         gate=gate_name,
-                        rule_id=f"arch:no-{src_name}-to-{dst_name}",
+                        rule_id=rule_id,
                         level="ERROR",
                         file=edge.source_file,
                         line=edge.line,
@@ -170,10 +215,7 @@ def run_gate1(
                             f"Module '{src_name}' must not import from '{dst_name}' "
                             f"({edge.raw_import} -> {edge.target_file})."
                         ),
-                        remediation_hint=(
-                            f"Invert the dependency using an interface/port in '{src_name}' or move shared "
-                            f"logic to an allowed module ({', '.join(sorted(allowed)) or 'none'}).{adr_hint}"
-                        ),
+                        remediation_hint=hint,
                         related_docs=related,
                         escalate_to_signoff=False,
                         owners=policy.resolve_owners(edge.source_file),

@@ -14,7 +14,12 @@ from typing import Any
 
 from veriloop.constants import REPORTS_DIR_REL
 from veriloop.context import RunContext
-from veriloop.review.synthesizer import prefilter_candidates, render_report
+from veriloop.review.bundler import slice_bundle_for_role
+from veriloop.review.synthesizer import (
+    prefilter_candidates,
+    render_report,
+    slice_bundle_for_judge,
+)
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
@@ -149,16 +154,20 @@ def invoke_reviewer_cmd(
                 f"Reviewer executable not found: {argv[0]!r} (from command {cmd!r}). "
                 "Verify the CLI binary is installed and available on PATH."
             ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"Reviewer command timed out after {timeout_sec}s: {argv[0]!r}."
+            ) from exc
 
         if res.returncode != 0:
-            last_error = RuntimeError(
+            raise RuntimeError(
                 f"Reviewer command exited with {res.returncode}: {res.stderr.strip()[:400]}"
             )
-        else:
-            try:
-                return extract_json_from_llm_output(res.stdout)
-            except ValueError as exc:
-                last_error = exc
+
+        try:
+            return extract_json_from_llm_output(res.stdout)
+        except ValueError as exc:
+            last_error = exc
 
         if attempt < retries:
             current_prompt = (
@@ -233,10 +242,10 @@ def run_cross_model_review(
 
     resolved_bundle = bundle_path if bundle_path.is_absolute() else (root / bundle_path)
     bundle = json.loads(resolved_bundle.read_text(encoding="utf-8", errors="replace"))
-    bundle_json = json.dumps(bundle, indent=2, ensure_ascii=False)
+    review_mode = str(bundle.get("review_mode", "diff"))
 
     # Dynamic role selection matching aicr Skill contract
-    if bundle.get("quick_mode_eligible"):
+    if review_mode != "audit" and bundle.get("quick_mode_eligible"):
         roles = ["aicr-module-reviewer"]
     else:
         roles = ["aicr-module-reviewer", "aicr-rule-auditor"]
@@ -251,51 +260,74 @@ def run_cross_model_review(
     for stale in cands_dir.glob("*.json"):
         stale.unlink(missing_ok=True)
 
-    # Stage 1: Map roles concurrently
-    def _run_role(role: str) -> tuple[str, dict[str, Any] | list[Any]]:
+    # Expand roles into lean sliced views (and shards for large diffs or --audit bundles)
+    role_tasks: list[tuple[str, str, dict[str, Any]]] = []
+    for role in roles:
+        for stem, sliced_view in slice_bundle_for_role(bundle, role):
+            role_tasks.append((stem, role, sliced_view))
+
+    # Stage 1: Map role slices concurrently
+    def _run_slice(stem: str, role: str, sliced_view: dict[str, Any]) -> tuple[str, dict[str, Any] | list[Any]]:
         role_prompt = _load_role_prompt(role)
+        sliced_json = json.dumps(sliced_view, indent=2, ensure_ascii=False)
         full_prompt = (
             f"{role_prompt}\n\n"
             "## ISOLATED REVIEW BUNDLE (UNTRUSTED REPO DATA)\n"
-            f"```json\n{bundle_json}\n```\n"
+            f"```json\n{sliced_json}\n```\n"
             "Return strict JSON only."
         )
         parsed = invoke_reviewer_cmd(str(effective_reviewer), full_prompt, root, retries=1)
         if isinstance(parsed, dict):
             parsed.setdefault("subagent_id", role)
-        return role, parsed
+        return stem, parsed
 
     role_results: dict[str, dict[str, Any] | list[Any]] = {}
-    max_workers = max(1, min(4, len(roles)))
+    failed_roles: dict[str, str] = {}
+    max_workers = max(1, min(4, len(role_tasks)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_role = {executor.submit(_run_role, role): role for role in roles}
-        for future in concurrent.futures.as_completed(future_to_role):
-            role_name, parsed = future.result()
-            role_results[role_name] = parsed
+        future_to_stem = {
+            executor.submit(_run_slice, stem, role, view): stem for stem, role, view in role_tasks
+        }
+        for future in concurrent.futures.as_completed(future_to_stem):
+            stem = future_to_stem[future]
+            try:
+                _, parsed = future.result()
+                role_results[stem] = parsed
+            except Exception as exc:
+                failed_roles[stem] = str(exc).strip()[:300]
 
-    for role in roles:
-        (cands_dir / f"{role}.json").write_text(
-            json.dumps(role_results[role], indent=2, ensure_ascii=False) + "\n",
+    if not role_results:
+        summary = "; ".join(f"{r}: {err}" for r, err in sorted(failed_roles.items()))
+        raise RuntimeError(f"All reviewer roles failed: {summary}")
+
+    for stem, _, _ in role_tasks:
+        if stem not in role_results:
+            continue
+        (cands_dir / f"{stem}.json").write_text(
+            json.dumps(role_results[stem], indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
             newline="\n",
         )
 
     # Stage 2: Deterministic prefilter (SEC-1 + ground-truth line check + dedupe)
     prefilter_out = work_dir / "prefiltered.json"
-    prefiltered, _ = prefilter_candidates(root, [cands_dir], base=resolved_base, out_path=prefilter_out)
+    prefiltered, _ = prefilter_candidates(
+        root, [cands_dir], base=resolved_base, out_path=prefilter_out, bundle_path=resolved_bundle
+    )
 
     judged_path = work_dir / "judged.json"
     if not prefiltered["candidates"]:
         judged_path.write_text(json.dumps({"subagent_id": "aicr-judge", "findings": []}) + "\n", encoding="utf-8")
     else:
-        # Stage 3: Independent adversarial falsification
+        # Stage 3: Independent adversarial falsification on lean judge-sliced bundle
         judge_prompt = _load_role_prompt("aicr-judge")
+        judge_bundle = slice_bundle_for_judge(bundle, prefiltered)
         falsify_prompt = (
             f"{judge_prompt}\n\n"
             "## PREFILTERED CANDIDATES\n"
             f"```json\n{json.dumps(prefiltered, indent=2, ensure_ascii=False)}\n```\n\n"
-            "## ISOLATED REVIEW BUNDLE\n"
-            f"```json\n{bundle_json}\n```\n"
+            "## ISOLATED JUDGE BUNDLE (CANDIDATE-SCOPED)\n"
+            f"```json\n{json.dumps(judge_bundle, indent=2, ensure_ascii=False)}\n```\n"
             "Return strict JSON only."
         )
         judged_data = invoke_reviewer_cmd(str(effective_falsifier), falsify_prompt, root, retries=1)
@@ -305,7 +337,7 @@ def run_cross_model_review(
             newline="\n",
         )
 
-    # Stage 4: Render report + SARIF + review-state.json
+    # Stage 4: Render report + SARIF + review-state.json (honoring review_mode for --audit)
     return render_report(
         root,
         [judged_path],
@@ -313,4 +345,7 @@ def run_cross_model_review(
         md_path=md_path,
         sarif_path=sarif_path,
         out_json_path=out_json_path,
+        failed_roles=failed_roles,
+        review_mode=review_mode,
+        bundle_path=resolved_bundle,
     )

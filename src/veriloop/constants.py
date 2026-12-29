@@ -11,12 +11,16 @@ CONFIG_DIR = ".veriloop"
 PROFILE_REL_PATH = f"{CONFIG_DIR}/profile.yaml"
 ARCH_REL_PATH = f"{CONFIG_DIR}/arch/architecture.yaml"
 RULES_INDEX_REL_PATH = f"{CONFIG_DIR}/rules/_index.yaml"
+PATTERNS_SINGLE_REL_PATH = f"{CONFIG_DIR}/rules/patterns.yaml"
+PATTERNS_DIR_REL = f"{CONFIG_DIR}/patterns"
 DISMISSED_REL_PATH = f"{CONFIG_DIR}/dismissed.md"
 REPORTS_DIR_REL = f"{CONFIG_DIR}/reports"
 
 DEFAULT_HARD_DENY_PATHS: tuple[str, ...] = (
     ".github/workflows/**",
     ".veriloop/semgrep/**",
+    ".veriloop/patterns/**",
+    ".veriloop/rules/patterns.yaml",
     ".veriloop/profile.yaml",
     ".veriloop/arch/architecture.yaml",
     ".veriloop/dismissed.md",

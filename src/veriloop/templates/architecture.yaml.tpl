@@ -26,10 +26,15 @@ protected_paths:
   hard_deny_silent_edit:
     - ".github/workflows/**"
     - ".veriloop/semgrep/**"
+    - ".veriloop/patterns/**"
+    - ".veriloop/rules/patterns.yaml"
     - ".veriloop/profile.yaml"
     - ".veriloop/arch/architecture.yaml"
     - ".veriloop/dismissed.md"
     - ".veriloop/rules/_index.yaml"
+  # Optional append-only artifacts (migrations, frozen schemas, proto v1):
+  # append_only_paths:
+  #   - "db/migrations/**"
   warn_on_edit:
     - ".veriloop/rules/**"
     - ".veriloop/adr/**"
@@ -63,6 +68,14 @@ scope_guard:
   max_lines_changed_warn: 800
   max_unrelated_modules_warn: 3
   flag_new_dependencies: true
+  # Optional opt-in incremental file-size ratchet (disabled by default):
+  # file_size_ratchet:
+  #   enabled: false
+  #   level: "ERROR"            # ERROR | WARNING
+  #   max_new_file_lines: 600
+  #   forbid_oversized_growth: true
+  #   include_globs: ["src/**"]
+  #   exclude_globs: ["tests/**"]
 
 # Gate 4: Cross-layer contract groups
 contract_groups:
@@ -78,7 +91,7 @@ contract_groups:
       - "db/migrations/**"
       - "**/*.sql"
 
-# Gate 5: Semgrep promoted hard rules
+# Gate 5: Native pattern rules (.veriloop/rules/patterns.yaml & .veriloop/patterns/*.yaml) + optional Semgrep
 semgrep:
   enabled: true
   rule_dirs: [".veriloop/semgrep"]

@@ -11,39 +11,43 @@ This guide explains what each of the 5 deterministic gates actually checks, how 
 When you run `veriloop check`, gates execute in order. Any gate that isn't configured for your project skips cleanly (`SKIPPED`) instead of failing.
 
 ### Gate 1 — Architecture Boundaries & Cycles (`gate-1-architecture`)
-- **What it catches**: Illegal cross-layer imports (e.g., `domain` importing `infrastructure`) and circular dependencies between modules.
-- **Languages supported**:
-  - **Python**: Native stdlib `ast` import analyzer (`python_ast`)
-  - **TypeScript / JavaScript**: `dependency-cruiser` (`depcruise` from system `PATH`) with built-in `tsconfig.json` static fallback (`js_ts`)
-  - **Go**: Native `go list -json ./...` (`go_list`)
-  - **Java / Kotlin**: Static package/import scanner (`java_kotlin`), plus an optional ArchUnit JVM guide
-- **Configured in**: `.veriloop/arch/architecture.yaml` (`modules:` and `allow_imports_from:`). Skipped automatically in `lite` tier.
+- **What it catches**: Illegal cross-layer imports (e.g., `domain` importing `infrastructure`, via `allow_imports_from` and/or blacklist `forbid_imports_from`) and circular dependencies between modules.
+- **Languages supported (Monorepo-ready)**:
+  - **Python**: Native stdlib `ast` analyzer (`python_ast`) with per-service project-root auto-discovery (`pyproject.toml` / `setup.py` / `setup.cfg` and nested `src/`)
+  - **TypeScript / JavaScript / Vue / Svelte**: `dependency-cruiser` (`depcruise` from system `PATH`) + built-in static scanner for `.vue`/`.svelte` `<script>` blocks and nearest-ancestor `tsconfig.json` / `tsconfig.app.json` / `jsconfig.json` / `vite.config.*` aliases (plus optional `path_aliases` override)
+  - **Go**: Native `go list -json ./...` across all discovered `go.mod` directories (`go_list`)
+  - **Java / Kotlin**: Comment-aware static package/import scanner (`java_kotlin`), plus an optional ArchUnit JVM guide
+- **Configured in**: `.veriloop/arch/architecture.yaml` (`modules:`, `allow_imports_from:`, `forbid_imports_from:`, optional `path_aliases:`, `fast_full_graph_max_source_files:`). Skipped automatically in `lite` tier.
 
-### Gate 2 — Protected Paths & Test Integrity (`gate-2-integrity`)
+### Gate 2 — Protected Paths, Append-Only Artifacts & Test Integrity (`gate-2-integrity`)
 - **What it catches**:
-  1. **Silent edits to sensitive files (`ERROR`)**: `.github/workflows/**`, `.veriloop/profile.yaml`, `.veriloop/arch/architecture.yaml`, `.veriloop/dismissed.md`, `.veriloop/rules/_index.yaml`, `.veriloop/semgrep/**`.
-  2. **Test anti-cheat (`ERROR`)**: Adding skip markers (`.skip(`, `xit(`, `xdescribe(`, `@pytest.mark.skip`, `@Disabled`, `@Ignore`, `t.Skip(`, `#[ignore]`) in active code (comments and string literals are ignored!) or deleting test files.
-  3. **Assertion weakening / escape hatches (`WARNING`)**: Reducing assertions or adding excessive escape hatches (e.g., `# noqa`, `@ts-ignore`).
+  1. **Silent edits to sensitive files (`ERROR`)**: `.github/workflows/**`, `.veriloop/profile.yaml`, `.veriloop/arch/architecture.yaml`, `.veriloop/dismissed.md`, `.veriloop/rules/_index.yaml`, `.veriloop/rules/patterns.yaml`, `.veriloop/patterns/**`, `.veriloop/semgrep/**`.
+  2. **Append-only artifact protection (`ERROR`)**: Optional `protected_paths.append_only_paths` blocks modifying, deleting, or renaming existing files (e.g., SQL migrations, frozen OpenAPI/Proto schemas) while allowing brand-new files.
+  3. **Test anti-cheat (`ERROR`)**: Adding skip markers (`.skip(`, `xit(`, `xdescribe(`, `@pytest.mark.skip`, `@Disabled`, `@Ignore`, `t.Skip(`, `#[ignore]`) in active code (comments and string literals are ignored!) or deleting test files (set `block_deleted_tests_without_tag: false` to downgrade to `WARNING`).
+  4. **Assertion weakening / escape hatches (`WARNING`)**: Reducing assertions or adding excessive escape hatches (e.g., `# noqa`, `@ts-ignore`).
 - **How to authorize intentional edits**:
   - Policy/CI files: include **`[arch-change]`** or **`[guardrail-update]`** in the commit message / PR title/body, or attach the **`arch-change`** / **`guardrail-update`** GitHub PR label.
+  - Append-only files: include **`[append-only-override]`** in the commit message / PR title/body, or attach the **`append-only-override`** GitHub PR label (`[arch-change]` does not bypass append-only paths).
   - Deleting obsolete test files: include **`[test-update]`** in the commit message / PR title/body, or attach the **`test-update`** GitHub PR label.
-  - Note: There is intentionally **no CLI bypass flag** for uncommitted protected-path edits.
+  - Note: There is intentionally **no CLI bypass flag** for uncommitted protected-path or append-only edits.
 
-### Gate 3 — Scope & New Dependencies (`gate-3-scope`)
+### Gate 3 — Scope, File-Size Ratchet & New Dependencies (`gate-3-scope`)
 - **What it catches**:
   1. **Newly added packages (`WARNING`)** across 7 dependency ecosystems: `package.json`, `pyproject.toml`, `requirements*.txt`, `go.mod`, `Cargo.toml`, `pom.xml`, and `build.gradle` / `build.gradle.kts`.
   2. **Blast radius (`WARNING`)**: Too many changed files (default `>20`), too many changed lines (default `>800`), or spreading edits across too many unrelated modules (default `>3`).
   3. **Pure formatting noise (`WARNING`)**: Large diffs dominated by whitespace/formatting churn.
+  4. **Opt-in incremental file-size ratchet (`ERROR` or `WARNING`, disabled by default)**: When `scope_guard.file_size_ratchet.enabled: true`, blocks oversized new files (`> max_new_file_lines`) and forbids growing existing oversized files relative to `git merge-base` without penalizing untouched legacy files.
 - **Configured in**: `.veriloop/arch/architecture.yaml` (`scope_guard:`).
 
 ### Gate 4 — Cross-Layer Contract Drift (`gate-4-contract`)
 - **What it catches**: Changing one side of a shared contract without updating its peer — for example, modifying a SQL migration (`db/migrations/**`) or OpenAPI schema (`openapi*.yaml`) without touching backend DTOs or frontend types.
 - **Configured in**: `.veriloop/arch/architecture.yaml` (`contract_groups:`).
 
-### Gate 5 — Custom Semgrep Rules (`gate-5-semgrep`)
-- **What it catches**: Your own project-specific deterministic rules promoted from past bugs (e.g., forbidding `eval()`, unsafe raw SQL, or deprecated helpers).
-- **Where rules live**: `.veriloop/semgrep/*.yaml` (read from `<base>` branch in diff/PR mode).
-- **Behavior**: Skips cleanly if `semgrep` is not installed or no `.veriloop/semgrep/*.yaml` rules exist.
+### Gate 5 — Native Pattern Rules, Presets & Optional Semgrep (`gate-5-rules`)
+- **What it catches**: Cross-platform zero-dependency regex rules (with decoupled `strip_comments` vs `strip_strings`, `multiline` + `added_lines` overlap, and `veriloop-allow` comments), built-in `presets` (`secrets`, `silent-exceptions` — supporting both string shorthand and object overrides), plus optional `.veriloop/semgrep/*.yaml` rules when `semgrep` is installed.
+- **Where rules live**: `.veriloop/rules/patterns.yaml`, `.veriloop/patterns/*.yaml`, and `.veriloop/semgrep/*.yaml` (strictly read from `<base>` in diff/PR mode per `SEC-1`).
+- **Local preview**: Run `veriloop rules-check [--paths ...]` to validate working-tree pattern rules and preview matches read-only (never writes `guardrail-latest.json` or SARIF).
+- **Behavior**: Skips cleanly when neither pattern rules nor Semgrep rules are configured (and shows `(+N pending rule file(s) in working tree)` if local unmerged rule files exist).
 
 ---
 
@@ -62,6 +66,7 @@ review:
   quick_mode_max_files: 3
   read_policy_from_base: true    # Always read policies & dismissed.md from base branch
   max_inline_comments: 10
+  audit_max_findings: 50         # Confirmed findings cap in --audit mode
   confidence_inline_threshold: 80
   p0_p1_confidence_floor: 65
   confidence_collapse_floor: 50
@@ -136,9 +141,10 @@ Record confirmed false positives or intentional exemptions (usually added via `/
 | :--- | :--- | :--- |
 | `veriloop init` | `veriloop init [--tier lite\|standard\|team] [--with-claude] [--with-hook] [--with-ci]` | Initialize or upgrade `.veriloop/` non-destructively (`--force` overwrites). |
 | `veriloop check` | `veriloop check [--fast\|--full] [--base main] [--test-cmd "pytest -q"] [--test-timeout 600] [--sarif path] [--json path]` | Run Gates 1–5 deterministic guardrails; writes `.veriloop/reports/guardrail-latest.json`. |
-| `veriloop bundle` | `veriloop bundle [--base main] [--spec docs/spec.md] [--incremental] [--out path]` | Pack an isolated review bundle (diff, base rules, cross-layer peers, optional spec). |
-| `veriloop review` | `veriloop review --bundle <json> --reviewer-cmd "<cmd>" [--falsifier-cmd "<cmd>"] [--md path] [--sarif path]` | Run cross-model read-only AI review + independent falsification from a bundle. |
-| `veriloop synthesize` | `veriloop synthesize --stage prefilter\|render --inputs <files...> [--md path] [--sarif path]` | Two-stage deterministic prefilter (validate file/line, dedupe, dismissed filter) and report renderer. |
+| `veriloop rules-check` | `veriloop rules-check [--paths src/app.py ...]` | Validate working-tree `.veriloop/rules/patterns.yaml` & `.veriloop/patterns/*.yaml` and preview matches read-only (never writes reports). |
+| `veriloop bundle` | `veriloop bundle [--base main] [--split-roles] [--audit <paths...>] [--spec docs/spec.md] [--incremental] [--out path]` | Pack an isolated diff or full-module `--audit` review bundle (optionally writing lean per-role / shard slices under `.veriloop/reports/bundles/`). |
+| `veriloop review` | `veriloop review --bundle <json> --reviewer-cmd "<cmd>" [--falsifier-cmd "<cmd>"] [--md path] [--sarif path]` | Run cross-model read-only AI review (role-sliced + judge-sliced) from a diff or `--audit` bundle. |
+| `veriloop synthesize` | `veriloop synthesize --stage prefilter\|render --inputs <files...> [--bundle path] [--mode diff\|audit] [--md path] [--sarif path]` | Two-stage deterministic prefilter (validate file/line, dedupe, dismissed filter, emit lean `aicr-judge.json`) and report renderer. |
 | `veriloop pr-comment` | `veriloop pr-comment --pr <num> --report <json> [--base origin/main] [--mode comment\|request-changes] [--dry-run]` | Publish idempotent GitHub PR inline comments with diff-hunk validation (anti-422). |
 | `veriloop state` | `veriloop state [--show\|--reset\|--record-fix-attempt]` | Inspect or reset `.veriloop/reports/review-state.json` and the auto-fix retry counter. |
 | `veriloop hook` | `veriloop hook session-start\|pre-tool-use` | Fast pure-stdlib (`<100ms`) lifecycle hook handler for Antigravity. |

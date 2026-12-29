@@ -118,12 +118,78 @@ def _match_dismissed(policy: PolicyBundle, item: dict[str, Any]) -> str | None:
     return None
 
 
+def slice_bundle_for_judge(
+    bundle: dict[str, Any],
+    prefiltered: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a lean judge bundle keeping only files/peers referenced by surviving candidates."""
+    candidates = prefiltered.get("candidates") or []
+    cand_files = {
+        to_posix(str(c.get("file", ""))) for c in candidates if isinstance(c, dict) and c.get("file")
+    }
+    needs_spec = any(
+        "spec" in str(c.get("category", "")).lower()
+        or "aicr-spec-auditor" in (c.get("corroborated_by") or [])
+        for c in candidates
+        if isinstance(c, dict)
+    )
+
+    is_audit = bundle.get("review_mode") == "audit"
+    files_key = "audit_files" if is_audit else "changed_files"
+    scoped_files = [
+        entry
+        for entry in (bundle.get(files_key) or [])
+        if isinstance(entry, dict) and to_posix(str(entry.get("path", ""))) in cand_files
+    ]
+
+    rel_pairs: list[dict[str, Any]] = []
+    rel_peer_paths: set[str] = set()
+    for pair in bundle.get("contract_pairs") or []:
+        if not isinstance(pair, dict):
+            continue
+        pair_changed = {to_posix(str(p)) for p in (pair.get("changed_files") or [])}
+        pair_peers = {to_posix(str(p)) for p in (pair.get("unchanged_peer_files") or [])}
+        if (pair_changed & cand_files) or (pair_peers & cand_files):
+            rel_pairs.append(pair)
+            rel_peer_paths.update(pair_peers)
+
+    rel_peers = [
+        peer
+        for peer in (bundle.get("cross_layer_peer_files") or [])
+        if isinstance(peer, dict)
+        and (
+            to_posix(str(peer.get("path", ""))) in rel_peer_paths
+            or to_posix(str(peer.get("path", ""))) in cand_files
+        )
+    ]
+
+    out: dict[str, Any] = {
+        "version": bundle.get("version", 1),
+        "tool": bundle.get("tool", "veriloop"),
+        "tool_version": bundle.get("tool_version", __version__),
+        "prompt_injection_guard": bundle.get("prompt_injection_guard", ""),
+        "review_mode": bundle.get("review_mode", "diff"),
+        "head_sha": bundle.get("head_sha"),
+        "base_ref": bundle.get("base_ref"),
+        "policy": bundle.get("policy", {}),
+        files_key: scoped_files,
+        "contract_pairs": rel_pairs,
+        "cross_layer_peer_files": rel_peers,
+        "scoped_context": bundle.get("scoped_context", {}),
+        "prefiltered": prefiltered,
+    }
+    if needs_spec and bundle.get("spec"):
+        out["spec"] = bundle["spec"]
+    return out
+
+
 def prefilter_candidates(
     repo_root: Path | None,
     input_paths: list[Path],
     *,
     base: str | None = None,
     out_path: Path | None = None,
+    bundle_path: Path | None = None,
 ) -> tuple[dict[str, Any], Path | None]:
     """Stage 2 deterministic prefilter: location check, ground-truth slice, dedupe, SEC-1 dismissed filter."""
     ctx = RunContext.resolve(repo_root, explicit_base=base)
@@ -230,6 +296,24 @@ def prefilter_candidates(
         "candidates": surviving,
     }
 
+    if bundle_path and surviving:
+        resolved_bundle = bundle_path if bundle_path.is_absolute() else (root / bundle_path)
+        if resolved_bundle.is_file():
+            try:
+                bundle_data = json.loads(resolved_bundle.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(bundle_data, dict):
+                    judge_bundle = slice_bundle_for_judge(bundle_data, payload)
+                    judge_dest = root / REPORTS_DIR_REL / "bundles" / "aicr-judge.json"
+                    judge_dest.parent.mkdir(parents=True, exist_ok=True)
+                    judge_dest.write_text(
+                        json.dumps(judge_bundle, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                        newline="\n",
+                    )
+                    payload["judge_bundle_path"] = to_posix(judge_dest.relative_to(root))
+            except (OSError, ValueError):
+                pass
+
     written: Path | None = None
     if out_path:
         written = out_path if out_path.is_absolute() else (root / out_path)
@@ -274,6 +358,7 @@ def _render_markdown(report: dict[str, Any], repo_root: Path) -> str:
         f"# Veriloop `aicr` Review Report (Risk: {report['risk_level']})",
         "",
         "## Coverage & Policy Provenance",
+        f"- **Review Mode**: `{report.get('review_mode', 'diff')}`",
         f"- **Policy Source**: `{cov['policy_source']}`",
         f"- **Changed Files**: {cov['changed_files_count']}",
         f"- **Inline Strong Signals**: {cov['inline_count']} (budget cap: {cov['max_inline_comments']})",
@@ -287,6 +372,11 @@ def _render_markdown(report: dict[str, Any], repo_root: Path) -> str:
             f"- **SEC-1 Alert**: Policy file modified in current diff "
             f"(`{', '.join(cov['policy_modified_in_diff'])}`); review executed against base policy."
         )
+    if cov.get("failed_roles"):
+        failed_summary = ", ".join(
+            f"`{role}` ({err})" for role, err in sorted(cov["failed_roles"].items())
+        )
+        lines.append(f"- **Failed Reviewer Roles (Partial Coverage)**: {failed_summary}")
     if report.get("newly_resolved_findings"):
         lines.append(
             f"- **Incremental Resolved**: {len(report['newly_resolved_findings'])} previously open finding(s) resolved."
@@ -326,6 +416,16 @@ def _render_markdown(report: dict[str, Any], repo_root: Path) -> str:
             lines.append(
                 f"- **[{item['severity']} | {item['confidence']}%]** `{item['file']}:{item['start_line']}` — {item['title']}"
             )
+            if item.get("trigger_path") or item.get("suggested_fix"):
+                lines.append("  <details>")
+                lines.append("  <summary>Details (Trigger Path &amp; Suggested Fix)</summary>")
+                lines.append("")
+                if item.get("trigger_path"):
+                    lines.append(f"  - **Trigger Path**: {item['trigger_path']}")
+                if item.get("suggested_fix"):
+                    lines.append(f"  - **Suggested Fix**: {item['suggested_fix']}")
+                lines.append("")
+                lines.append("  </details>")
         lines.append("")
 
     collapsible = report["collapsible_findings"]
@@ -347,6 +447,27 @@ def _render_markdown(report: dict[str, Any], repo_root: Path) -> str:
     return "\n".join(lines)
 
 
+def _resolve_trusted_review_mode(
+    root: Path,
+    explicit_mode: str | None,
+    bundle_path: Path | None,
+) -> str:
+    if explicit_mode and explicit_mode.strip():
+        return explicit_mode.strip().lower()
+    if bundle_path is not None:
+        resolved_b = bundle_path if bundle_path.is_absolute() else (root / bundle_path)
+        if resolved_b.is_file():
+            try:
+                data = json.loads(resolved_b.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(data, dict) and isinstance(data.get("review_mode"), str):
+                    cand = data["review_mode"].strip().lower()
+                    if cand in ("diff", "incremental", "audit"):
+                        return cand
+            except (OSError, ValueError):
+                pass
+    return "diff"
+
+
 def render_report(
     repo_root: Path | None,
     input_paths: list[Path],
@@ -356,19 +477,25 @@ def render_report(
     sarif_path: Path | None = None,
     out_json_path: Path | None = None,
     update_state: bool = True,
+    failed_roles: dict[str, str] | None = None,
+    review_mode: str | None = None,
+    bundle_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Stage 4 deterministic synthesizer: threshold triage, Top-10 budget, Markdown/SARIF, state update."""
+    """Stage 4 deterministic synthesizer: threshold triage, display budget, Markdown/SARIF, state update."""
     ctx = RunContext.resolve(repo_root, explicit_base=base)
     root = ctx.repo_root
     resolved_base = ctx.base_ref
     changes = ctx.changes
     policy = ctx.policy
 
+    effective_mode = _resolve_trusted_review_mode(root, review_mode, bundle_path)
+    is_audit = effective_mode == "audit"
+
     review_cfg = policy.profile_cfg.review
     inline_thresh = review_cfg.confidence_inline_threshold
     p0_p1_floor = review_cfg.p0_p1_confidence_floor
     collapse_floor = review_cfg.confidence_collapse_floor
-    max_inline = review_cfg.max_inline_comments
+    max_inline = review_cfg.audit_max_findings if is_audit else review_cfg.max_inline_comments
     max_retries = policy.profile_cfg.loop.max_auto_fix_retries
 
     raw_items = _load_all_inputs(input_paths)
@@ -460,7 +587,7 @@ def render_report(
         risk_level = "LOW"
 
     newly_resolved: list[dict[str, Any]] = []
-    if update_state:
+    if update_state and not is_audit:
         _, newly_resolved = reconcile_open_findings(
             root,
             inline_candidates,
@@ -473,6 +600,7 @@ def render_report(
         "tool": "veriloop",
         "tool_version": __version__,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "review_mode": effective_mode,
         "head_sha": get_head_sha(root),
         "base_ref": resolved_base,
         "risk_level": risk_level,
@@ -488,6 +616,7 @@ def render_report(
             "policy_filtered_count": policy_filtered_count,
             "invalid_location_count": invalid_location_count,
             "dropped_low_confidence_count": dropped_low_conf_count,
+            "failed_roles": dict(failed_roles or {}),
         },
         "inline_comments": inline_comments,
         "overflow_comments": overflow_comments,

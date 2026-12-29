@@ -79,6 +79,27 @@ def extract_edges_from_go_packages(
     return edges
 
 
+_GO_SKIP_DIRS = frozenset({"vendor", "testdata", "node_modules", ".git"})
+
+
+def _discover_go_mod_dirs(all_repo_files: list[str], repo_root: Path) -> list[str]:
+    """Discover all directories containing `go.mod` across a single- or multi-module repo."""
+    dirs: set[str] = set()
+    for rel in all_repo_files:
+        posix = to_posix(rel)
+        parts = posix.split("/")
+        if parts[-1] != "go.mod":
+            continue
+        if any(seg in _GO_SKIP_DIRS for seg in parts[:-1]):
+            continue
+        parent = "/".join(parts[:-1])
+        if (repo_root / posix).is_file():
+            dirs.add(parent)
+    if (repo_root / "go.mod").is_file():
+        dirs.add("")
+    return sorted(dirs)
+
+
 class GoListAdapter:
     """Extract Go package import edges using native `go list -json ./...`."""
 
@@ -105,41 +126,57 @@ class GoListAdapter:
                 mode="skipped",
                 notes=["`go` toolchain not found on PATH; skipped Go dependency boundary scan."],
             )
-        if not (repo_root / "go.mod").is_file():
+        mod_dirs = _discover_go_mod_dirs(all_repo_files, repo_root)
+        if not mod_dirs:
             return AdapterScanResult(
                 adapter_name=self.name,
                 mode="skipped",
-                notes=["No go.mod at repository root; skipped `go list -json ./...`."],
+                notes=["No go.mod found in repository; skipped `go list -json ./...`."],
             )
 
-        try:
-            res = subprocess.run(
-                [go_bin, "list", "-json", "./..."],
-                cwd=repo_root,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-            )
-            if res.returncode != 0 or not res.stdout.strip():
-                return AdapterScanResult(
-                    adapter_name=self.name,
-                    mode="skipped",
-                    notes=[f"`go list -json ./...` failed (exit {res.returncode}); skipped."],
+        packages: list[dict[str, Any]] = []
+        notes: list[str] = []
+        succeeded = 0
+        for mod_dir in mod_dirs:
+            cwd = (repo_root / mod_dir) if mod_dir else repo_root
+            label = mod_dir or "."
+            try:
+                res = subprocess.run(
+                    [go_bin, "list", "-json", "./..."],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
                 )
-            packages = _parse_go_list_stream(res.stdout)
-        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                if res.returncode != 0 or not res.stdout.strip():
+                    notes.append(f"`go list -json ./...` in {label} failed (exit {res.returncode}); skipped module.")
+                    continue
+                packages.extend(_parse_go_list_stream(res.stdout))
+                succeeded += 1
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                notes.append(f"`go list` error in {label}: {exc}")
+
+        if succeeded == 0:
             return AdapterScanResult(
                 adapter_name=self.name,
                 mode="skipped",
-                notes=[f"`go list` error: {exc}"],
+                notes=notes or ["`go list -json ./...` produced no packages; skipped."],
             )
 
-        edges = extract_edges_from_go_packages(repo_root, packages, go_targets)
+        raw_edges = extract_edges_from_go_packages(repo_root, packages, go_targets)
+        seen_edges: set[tuple[str, str, str]] = set()
+        edges: list[ImportEdge] = []
+        for edge in raw_edges:
+            key = (edge.source_file, edge.target_file, edge.raw_import)
+            if key not in seen_edges:
+                seen_edges.add(key)
+                edges.append(edge)
+        notes.insert(0, f"Resolved Go dependency graph via `go list -json ./...` ({succeeded}/{len(mod_dirs)} module(s)).")
         return AdapterScanResult(
             adapter_name=self.name,
             mode="tool",
             edges=edges,
-            notes=["Resolved Go dependency graph via `go list -json ./...`."],
+            notes=notes,
         )

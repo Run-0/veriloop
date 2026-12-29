@@ -2,12 +2,34 @@
 
 All notable changes to `veriloop` are documented in this file.
 
-## [0.1.1] - 2026-12-28
+## [0.2.0] - 2026-12-28
+
+### Added
+- **Zero-Dependency Native Pattern Rule Engine & Presets (`gate-5-rules`, `pattern_engine.py`, `veriloop rules-check`)**:
+  - Unified Gate 5 into **`gate-5-rules`**: runs native cross-platform regex rules from `.veriloop/rules/patterns.yaml` and `.veriloop/patterns/*.{yaml,yml}` (strictly read from `<base>` per `SEC-1` and added to `DEFAULT_HARD_DENY_PATHS` / `hooks_cmd.py`), optionally layering `.veriloop/semgrep/*.yaml` when `semgrep` is installed.
+  - Decoupled language-aware `strip_comments` (default `true`, preserving string literals) from `strip_strings` (default `false`), added `multiline` (`re.MULTILINE` with `[start_line, end_line]` overlap against `added_lines`) and opt-in `dotall: false`, plus line/previous-line `allow_marker` exemptions.
+  - Built-in `presets` supporting both string shorthand (`- secrets`, `- silent-exceptions`) and object overrides (`name`, `level`, `paths`, `exclude_paths` merged additively onto preset defaults, `scope`).
+  - Added pending working-tree rule count notice in Gate 5 summary and a read-only `veriloop rules-check [--paths ...]` preview command that validates local rules without writing `guardrail-latest.json` or SARIF.
+- **Gate 2 Append-Only Path Guard (`protected_paths.append_only_paths`)**: Blocks modifications, deletions, and renames (`M`/`D`/`R` including `old_path`) of base-existing append-only artifacts (migrations, frozen schemas, proto contracts, ledgers) unless explicitly committed with `[append-only-override]` or exact `append-only-override` PR label (`[arch-change]`/`[guardrail-update]` do not bypass it).
+- **Gate 3 Opt-In Incremental File-Size Ratchet (`scope_guard.file_size_ratchet`)**: Disabled by default (`enabled: false`), configurable `level: "ERROR" | "WARNING"`, enforces `max_new_file_lines` on new files and forbids growing oversized files relative to `git merge-base` (handling renames via `old_path`) without penalizing untouched legacy files.
+- **Full Monorepo Adapter Auto-Discovery & SFC Support (`js_ts.py`, `python_ast.py`, `go_list.py`)**:
+  - `js_ts.py`: Added `.vue` and `.svelte` `<script>` line-preserving extraction (never bypassed by `depcruise`), auto-discovery of `tsconfig.json` / `tsconfig.app.json` / `jsconfig.json` / `vite.config.{js,ts,mjs,mts}` bound by nearest ancestor directory (zero JS execution), plus optional explicit `architecture.yaml` `path_aliases`.
+  - `python_ast.py`: Auto-discovers nested Python project roots (`pyproject.toml` / `setup.py` / `setup.cfg` and nested `src/`) with per-root isolated module indices to prevent cross-service package collisions.
+  - `go_list.py`: Discovers all `go.mod` directories across multi-module Go monorepos (skipping `vendor/` and `testdata/`), aggregating packages with partial-failure tolerance.
+- **AICR Context Slicing & Full-Module `--audit` Mode (`bundler.py`, `synthesizer.py`, `cross_model.py`, `aicr-judge.md`)**:
+  - `veriloop bundle --split-roles` writes lean role-specific slices under `.veriloop/reports/bundles/` (sharding large `aicr-module-reviewer` diffs and enforcing `MAX_TOTAL_DIFF_CHARS = 180_000`); `synthesize --stage prefilter --bundle` emits candidate-scoped `bundles/aicr-judge.json`; `cross_model.py` uses both automatically.
+  - `veriloop bundle --audit <paths...>` packs balanced source shards (`--max-shard-files`, `--max-shard-chars`, `--include-tests`), paired with `synthesize --stage render --mode diff|audit`, `review.audit_max_findings` (default `50`), `review-state.json` isolation, collapsible `overflow_comments` details, `cross_model.py` `review_mode` pass-through, and updated `aicr-judge.md` Rule #5.
 
 ### Security
 - **Path Traversal Hardening in Synthesizer (`synthesizer.py`)**: `_read_file_lines_safe()` now rejects empty paths, absolute POSIX/Windows paths, Windows drive prefixes, `..` traversal, and symlinks resolving outside `repo_root` via `.resolve()` + `is_relative_to()`, preventing untrusted LLM JSON findings from leaking host files into `verified_source_snippet`.
 
 ### Fixed
+- **Gate 1 `forbid_imports_from` & Fast-Mode Source Counting (`gate1_arch.py`)**: Enforced `forbid_imports_from` (including blacklist-only modules without `allow_imports_from`) and counted only adapter-supported source files (`<= 600` default, configurable via `fast_full_graph_max_source_files`) instead of all repo assets.
+- **Gate 2 `block_deleted_tests_without_tag: false` (`gate2_integrity.py`)**: Downgrades untagged test deletions to `WARNING` (`integrity:deleted-test-warning`) when configured `false`.
+- **Gate 3 `Cargo.toml` & `pom.xml` Dependency Parsing (`gate3_scope.py`)**: Upgraded `Cargo.toml` to section-aware `tomllib` (+ Python 3.10 stdlib fallback) and `pom.xml` to stdlib XML `<dependencies>` parsing (excluding `<plugins>` and `<exclusions>`), eliminating metadata false positives.
+- **Java/Kotlin Comment Stripping & Wildcard Imports (`java_kotlin.py`)**: Strips `//` and `/* ... */` comments with 16 KB package scan window and emits representative wildcard `.*` edges per distinct directory instead of truncating to `[:1]`.
+- **Cross-Model CLI Retry & Partial Failure Handling (`cross_model.py`, `synthesizer.py`)**: Retries invalid JSON only on exit code `0` (never retrying non-zero exits or timeouts) and surfaces single-role failures in `coverage.failed_roles` instead of aborting the whole review.
+- **CI Prompt Parity Guard (`.github/workflows/ci.yml`)**: Verifies `agents/aicr-*.md` and packaged `src/veriloop/prompts/aicr-*.md` stay byte-identical.
 - **Fail-Fast `--base` Resolution (`git_utils.py`, `cli.py`)**: Explicit `--base <ref>` flags now raise `BaseRefNotFoundError` (exit code `2`) with actionable fetch guidance instead of silently falling back to `HEAD` (`0 file(s)` false green in shallow clones or typos).
 - **PR Three-Dot `merge-base` Diff Semantics (`git_utils.py`)**: `collect_changes()` now computes `git merge-base <base> HEAD` so commits merged into `<base>` by teammates after branching are no longer flagged as reverse edits in Gate 2/3/4 or misaligned in `pr-comment`, while `SEC-1` policy loading continues reading strictly from the latest `<base>`.
 - **Non-ASCII / Chinese Path Support & Windows UTF-8 Safety (`git_utils.py`, `cli.py`, `action.yml`)**: `run_git()` now passes `-c core.quotepath=false` so non-ASCII filenames are never octal-escaped; `cli.py` reconfigures stdio to UTF-8 and `action.yml` sets `PYTHONUTF8: "1"` to prevent `UnicodeEncodeError` on Windows runners.

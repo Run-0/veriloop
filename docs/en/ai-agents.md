@@ -54,8 +54,8 @@ Asking the same model that wrote your code to review it often leads to confirmat
 ### Run Locally in 2 Commands
 
 ```bash
-# 1. Pack an isolated review bundle (includes diff, base-branch rules, cross-layer peers, and optional spec)
-veriloop bundle --base main --spec docs/spec.md --out .veriloop/reports/review-bundle.json
+# 1. Pack an isolated review bundle with lean per-role slices
+veriloop bundle --base main --split-roles --spec docs/spec.md --out .veriloop/reports/review-bundle.json
 
 # 2. Run a read-only external reviewer CLI + independent falsification stage
 veriloop review \
@@ -64,6 +64,15 @@ veriloop review \
   --md .veriloop/reports/aicr-latest.md \
   --sarif .veriloop/reports/aicr-latest.sarif \
   --out .veriloop/reports/aicr-latest.json
+```
+
+### Existing-Code Module Audit (`--audit`)
+
+To sweep an existing directory or module for latent bugs without a git diff, use `--audit` (generates balanced shards, skips tests/locks unless `--include-tests`, relaxes the confirmed display cap to `review.audit_max_findings`, and never mutates `review-state.json`):
+
+```bash
+veriloop bundle --audit src/billing --base main --split-roles --out .veriloop/reports/review-bundle.json
+veriloop synthesize --stage render --inputs .veriloop/reports/judged.json --mode audit --base main --md .veriloop/reports/aicr-latest.md
 ```
 
 Common read-only reviewer CLI examples:

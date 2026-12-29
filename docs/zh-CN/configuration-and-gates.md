@@ -11,39 +11,43 @@
 运行 `veriloop check` 时，5 道门禁按顺序执行。凡是你尚未配置的功能会自动优雅跳过（`SKIPPED`），不会凭空报错卡住构建。
 
 ### Gate 1 — 模块架构边界与循环依赖（`gate-1-architecture`）
-- **拦截什么**：跨层非法引用（例如 `domain` 层直接 `import` `infrastructure` 层）以及模块间的循环依赖。
-- **支持语言**：
-  - **Python**：标准库 `ast` 原生解析（`python_ast`）
-  - **TypeScript / JavaScript**：优先调用系统 `PATH` 中的 `dependency-cruiser`（`depcruise`），未安装时自动降级为内置 `tsconfig.json` 静态解析（`js_ts`）
-  - **Go**：原生 `go list -json ./...`（`go_list`）
-  - **Java / Kotlin**：静态包与 import 扫描（`java_kotlin`），并附带 ArchUnit JVM 构建测试指引
-- **配置位置**：`.veriloop/arch/architecture.yaml` 中的 `modules:` 与 `allow_imports_from:`。在 `lite` 档自动跳过。
+- **拦截什么**：跨层非法引用（支持白名单 `allow_imports_from` 与/或黑名单 `forbid_imports_from`）以及模块间的循环依赖。
+- **支持语言（原生兼容 Monorepo）**：
+  - **Python**：标准库 `ast` 原生解析（`python_ast`），自动发现任意子目录下的 Python 项目根（`pyproject.toml` / `setup.py` / `setup.cfg` 及其 `src/`）并按项目根隔离索引防同名包冲突
+  - **TypeScript / JavaScript / Vue / Svelte**：优先调用系统 `PATH` 中的 `dependency-cruiser`（`depcruise`）+ 内置 `.vue`/`.svelte` `<script>` 行号保真静态扫描，自动发现全仓 `tsconfig.json` / `tsconfig.app.json` / `jsconfig.json` / `vite.config.*` 按最近祖先目录就近绑定（零执行 JS，另支持可选 `path_aliases` 显式覆写）
+  - **Go**：自动发现全仓所有 `go.mod` 目录并逐模块执行原生 `go list -json ./...`（`go_list`）
+  - **Java / Kotlin**：去注释静态包与 import 扫描（`java_kotlin`），并附带 ArchUnit JVM 构建测试指引
+- **配置位置**：`.veriloop/arch/architecture.yaml` 中的 `modules:`、`allow_imports_from:`、`forbid_imports_from:`、可选 `path_aliases:` 与 `fast_full_graph_max_source_files:`。在 `lite` 档自动跳过。
 
-### Gate 2 — 受保护路径与防偷懒测试（`gate-2-integrity`）
+### Gate 2 — 受保护路径、只增不改文件与防偷懒测试（`gate-2-integrity`）
 - **拦截什么**：
-  1. **静默修改关键文件（`ERROR`）**：`.github/workflows/**`、`.veriloop/profile.yaml`、`.veriloop/arch/architecture.yaml`、`.veriloop/dismissed.md`、`.veriloop/rules/_index.yaml`、`.veriloop/semgrep/**`。
-  2. **测试偷懒作弊（`ERROR`）**：在有效代码中新增跳过标记（`.skip(`、`xit(`、`xdescribe(`、`@pytest.mark.skip`、`@Disabled`、`@Ignore`、`t.Skip(`、`#[ignore]`；已自动过滤注释与字符串字面量，防止误报）或私自删除测试文件。
-  3. **断言弱化与逃逸注解泛滥（`WARNING`）**：测试中断言显著减少，或大批量新增 `# noqa` / `@ts-ignore` 等逃逸注解。
+  1. **静默修改关键文件（`ERROR`）**：`.github/workflows/**`、`.veriloop/profile.yaml`、`.veriloop/arch/architecture.yaml`、`.veriloop/dismissed.md`、`.veriloop/rules/_index.yaml`、`.veriloop/rules/patterns.yaml`、`.veriloop/patterns/**`、`.veriloop/semgrep/**`。
+  2. **只增不改文件保护（`ERROR`）**：可选 `protected_paths.append_only_paths` 禁止修改、删除或重命名基线已存在的文件（如 SQL 迁移、冻结 OpenAPI/Proto 契约、审计账本），同时允许正常新增文件。
+  3. **测试偷懒作弊（`ERROR`）**：在有效代码中新增跳过标记（`.skip(`、`xit(`、`xdescribe(`、`@pytest.mark.skip`、`@Disabled`、`@Ignore`、`t.Skip(`、`#[ignore]`；已自动过滤注释与字符串字面量，防止误报）或私自删除测试文件（设为 `block_deleted_tests_without_tag: false` 可降级为 `WARNING`）。
+  4. **断言弱化与逃逸注解泛滥（`WARNING`）**：测试中断言显著减少，或大批量新增 `# noqa` / `@ts-ignore` 等逃逸注解。
 - **人工合理改动如何放行**：
   - 修改策略/CI 文件：在 Commit 信息或 PR 标题/正文中加入 **`[arch-change]`** 或 **`[guardrail-update]`**，或给 GitHub PR 打上 **`arch-change`** / **`guardrail-update`** 标签。
+  - 修改只增不改文件：在 Commit 信息或 PR 标题/正文中加入 **`[append-only-override]`**，或给 GitHub PR 打上 **`append-only-override`** 标签（`[arch-change]` 不会绕过只增不改保护）。
   - 删除确实已废弃的测试文件：在 Commit 信息或 PR 标题/正文中加入 **`[test-update]`**，或给 GitHub PR 打上 **`test-update`** 标签。
-  - 注意：设计上**刻意不提供 CLI 绕过开关**，未提交的受保护路径本地改动永远不允许静默放行。
+  - 注意：设计上**刻意不提供 CLI 绕过开关**，未提交的受保护路径或只增不改文件本地改动永远不允许静默放行。
 
-### Gate 3 — 改动范围与新增依赖检测（`gate-3-scope`）
+### Gate 3 — 改动范围、文件行数棘轮与新增依赖检测（`gate-3-scope`）
 - **拦截什么**：
   1. **新增第三方依赖（`WARNING`）**：覆盖 7 类依赖清单——`package.json`、`pyproject.toml`、`requirements*.txt`、`go.mod`、`Cargo.toml`、`pom.xml`、`build.gradle` / `build.gradle.kts`。
   2. **改动爆炸半径过大（`WARNING`）**：改动文件数超阈值（默认 `>20`）、增删行数过多（默认 `>800`）或横跨过多无关模块（默认 `>3`）。
   3. **纯格式噪音（`WARNING`）**：大面积空白或格式变动淹没真正业务逻辑。
+  4. **可选增量文件行数棘轮（`ERROR` 或 `WARNING`，默认关闭）**：开启 `scope_guard.file_size_ratchet.enabled: true` 后，拦住超限新文件（`> max_new_file_lines`）并禁止存量超大文件相对 `git merge-base` 继续变长，且绝不误伤未改动历史大文件。
 - **配置位置**：`.veriloop/arch/architecture.yaml` 中的 `scope_guard:`。
 
 ### Gate 4 — 跨层契约单端漂移告警（`gate-4-contract`）
 - **拦截什么**：共享契约只改了一端却忘了改另一端——例如改了数据库迁移（`db/migrations/**`）或 OpenAPI 契约（`openapi*.yaml`），却没同步更新后端 DTO 或前端类型定义。
 - **配置位置**：`.veriloop/arch/architecture.yaml` 中的 `contract_groups:`。
 
-### Gate 5 — 自定义 Semgrep 硬规则（`gate-5-semgrep`）
-- **拦截什么**：团队把历史踩坑沉淀成的项目专属确定性规则（例如禁止 `eval()`、禁用不安全裸 SQL 或旧版接口）。
-- **规则位置**：`.veriloop/semgrep/*.yaml`（在 Diff/PR 模式下强制从 `<base>` 分支读取）。
-- **默认行为**：未安装 `semgrep` 或目录下没有规则文件时自动优雅跳过。
+### Gate 5 — 内置模式规则引擎、预设包与可选 Semgrep（`gate-5-rules`）
+- **拦截什么**：跨平台零依赖自定义正则规则（`strip_comments` 与 `strip_strings` 解耦、支持 `multiline` 新增行区间重叠判定与 `veriloop-allow` 行内豁免）、内置预设包 `presets`（`secrets`、`silent-exceptions`，同时支持字符串简写与对象覆写），并在装有 `semgrep` 时叠加 `.veriloop/semgrep/*.yaml`。
+- **规则位置**：`.veriloop/rules/patterns.yaml`、`.veriloop/patterns/*.yaml` 与 `.veriloop/semgrep/*.yaml`（在 Diff/PR 模式下严格按 `SEC-1` 从 `<base>` 分支读取）。
+- **本地只读试跑**：运行 `veriloop rules-check [--paths ...]` 校验工作区规则语法并预览命中效果（绝不写入 `guardrail-latest.json` 或 SARIF）。
+- **默认行为**：两类规则均未配置时自动优雅跳过（若本地工作区存在未合入 `<base>` 的规则文件，摘要会提示 `(+N pending rule file(s) in working tree)`）。
 
 ---
 
@@ -62,6 +66,7 @@ review:
   quick_mode_max_files: 3
   read_policy_from_base: true    # 强制从基线分支读取规则与 dismissed.md
   max_inline_comments: 10
+  audit_max_findings: 50         # --audit 老代码扫雷模式展示上限
   confidence_inline_threshold: 80
   p0_p1_confidence_floor: 65
   confidence_collapse_floor: 50
@@ -136,9 +141,10 @@ contract_groups:
 | :--- | :--- | :--- |
 | `veriloop init` | `veriloop init [--tier lite\|standard\|team] [--with-claude] [--with-hook] [--with-ci]` | 初始化或无损升级 `.veriloop/` 配置（加 `--force` 强制覆盖）。 |
 | `veriloop check` | `veriloop check [--fast\|--full] [--base main] [--test-cmd "pytest -q"] [--test-timeout 600] [--sarif path] [--json path]` | 执行 5 维确定性门禁，输出 `.veriloop/reports/guardrail-latest.json`。 |
-| `veriloop bundle` | `veriloop bundle [--base main] [--spec docs/spec.md] [--incremental] [--out path]` | 打包隔离评审上下文（diff、基线规则、跨层对端文件与可选需求文档）。 |
-| `veriloop review` | `veriloop review --bundle <json> --reviewer-cmd "<cmd>" [--falsifier-cmd "<cmd>"] [--md path] [--sarif path]` | 从评审包调用外部只读 CLI 执行异构评审与独立反向证伪。 |
-| `veriloop synthesize` | `veriloop synthesize --stage prefilter\|render --inputs <files...> [--md path] [--sarif path]` | 两段式确定性合成器：先做真实文件/行号核验、去重与豁免过滤，再渲染报告。 |
+| `veriloop rules-check` | `veriloop rules-check [--paths src/app.py ...]` | 只读校验工作区 `.veriloop/rules/patterns.yaml` 与 `.veriloop/patterns/*.yaml` 并预览命中效果（绝不写报告）。 |
+| `veriloop bundle` | `veriloop bundle [--base main] [--split-roles] [--audit <paths...>] [--spec docs/spec.md] [--incremental] [--out path]` | 打包隔离 Diff 或全量模块 `--audit` 评审包（可选落盘按角色/分片瘦身视图到 `.veriloop/reports/bundles/`）。 |
+| `veriloop review` | `veriloop review --bundle <json> --reviewer-cmd "<cmd>" [--falsifier-cmd "<cmd>"] [--md path] [--sarif path]` | 从 Diff 或 `--audit` 评审包调用外部只读 CLI 执行按角色切片评审与独立反向证伪。 |
+| `veriloop synthesize` | `veriloop synthesize --stage prefilter\|render --inputs <files...> [--bundle path] [--mode diff\|audit] [--md path] [--sarif path]` | 两段式确定性合成器：核验真实文件/行号、去重、豁免过滤并产出瘦身 `aicr-judge.json`，再渲染报告。 |
 | `veriloop pr-comment` | `veriloop pr-comment --pr <num> --report <json> [--base origin/main] [--mode comment\|request-changes] [--dry-run]` | 幂等发布 GitHub PR 行内评论，内置 Diff Hunk 校验防 HTTP 422。 |
 | `veriloop state` | `veriloop state [--show\|--reset\|--record-fix-attempt]` | 查看或重置 `.veriloop/reports/review-state.json` 及自动修复重试计数。 |
 | `veriloop hook` | `veriloop hook session-start\|pre-tool-use` | 供 Antigravity 调用的超快纯标准库（`<100ms`）生命周期钩子处理器。 |
