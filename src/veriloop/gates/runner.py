@@ -18,6 +18,7 @@ from veriloop.gates.gate2_integrity import run_gate2
 from veriloop.gates.gate3_scope import run_gate3
 from veriloop.gates.gate4_contract import run_gate4
 from veriloop.gates.gate5_semgrep import run_gate5
+from veriloop.gates.gate6_docs import run_gate6
 from veriloop.git_utils import list_tracked_and_untracked_files
 
 
@@ -129,6 +130,7 @@ def run_check(
     *,
     mode: str = "fast",
     base: str | None = None,
+    strict: bool = False,
     test_cmd: str | None = None,
     test_timeout: int | None = None,
     sarif_path: Path | None = None,
@@ -149,6 +151,7 @@ def run_check(
     g3 = run_gate3(root, policy, changes, base_ref=resolved_base)
     g4, contract_pairs = run_gate4(root, policy, changes, all_files=all_files)
     g5 = run_gate5(root, policy, changes, mode=mode, all_files=all_files)
+    g6 = run_gate6(root, policy, changes, mode=mode, all_files=all_files, strict=strict)
 
     effective_timeout = _resolve_test_timeout(test_timeout, policy.profile_cfg.loop.test_cmd_timeout_sec)
     test_summary = _run_test_command(root, test_cmd, timeout_sec=effective_timeout) if test_cmd else None
@@ -166,7 +169,7 @@ def run_check(
         policy_source=policy.policy_source,
         policy_modified_in_diff=policy.policy_modified_in_diff,
         changed_files=sorted(changed_paths),
-        gates=[g1, g2, g3, g4, g5],
+        gates=[g1, g2, g3, g4, g5, g6],
         contract_pairs=contract_pairs,
         test_run_summary=test_summary,
         config_warnings=combined_config_warnings,

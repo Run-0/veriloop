@@ -57,7 +57,7 @@ jobs:
         with:
           fetch-depth: 0 # Needed to compare against the PR base branch
 
-      - uses: Run-0/veriloop@v0 # Or pin an exact version: Run-0/veriloop@v0.2.2
+      - uses: Run-0/veriloop@v0 # Or pin an exact version: Run-0/veriloop@v0.2.3
         with:
           mode: full
 ```

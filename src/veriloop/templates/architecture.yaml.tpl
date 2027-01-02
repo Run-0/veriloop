@@ -74,7 +74,7 @@ scope_guard:
   #   level: "ERROR"            # ERROR | WARNING
   #   max_new_file_lines: 600
   #   forbid_oversized_growth: true
-  #   include_globs: ["src/**"]
+  #   include_globs: ["src/**", "**/*.css", "**/*.scss"]
   #   exclude_globs: ["tests/**"]
 
 # Gate 4: Cross-layer contract groups
@@ -90,9 +90,37 @@ contract_groups:
       - "**/*.proto"
       - "db/migrations/**"
       - "**/*.sql"
+    # Optional exclusions to prevent overlap across contract groups:
+    # exclude_globs:
+    #   - "db/migrations/*video*.sql"
+    # Optional: only flag single-sided drift when schema/route/entity signals appear in diff:
+    # require_contract_signals: false
 
 # Gate 5: Native pattern rules (.veriloop/rules/patterns.yaml & .veriloop/patterns/*.yaml) + optional Semgrep
 semgrep:
   enabled: true
   rule_dirs: [".veriloop/semgrep"]
   fail_on_severity: ["ERROR"]
+
+# Optional opt-in language dead-code / unused-dependency adapters (gracefully skipped if CLI not installed):
+# hygiene_tools:
+#   enabled: false
+#   timeout_sec: 60
+#   tools:
+#     - name: "ruff"             # Built-in: ruff | vulture | knip | mvn-dep-analyze
+#       level: "WARNING"
+#       run_in_fast: true
+#     - name: "knip"
+#       level: "WARNING"
+#       run_in_fast: false
+
+# Gate 6: Deterministic doc dead-path, AGENTS.md budget & _index.yaml sync_docs guard
+# doc_guard:
+#   enabled: true
+#   level: "WARNING"             # ERROR | WARNING
+#   agents_md_max_lines: 100
+#   agents_md_max_bytes: 4096
+#   check_backtick_paths: "maps" # maps (AGENTS.md & .veriloop/**) | all | off
+#   sync_docs_level: "WARNING"   # ERROR | WARNING | INFO
+#   check_paths: ["AGENTS.md", "docs/**/*.md", ".veriloop/**/*.md"]
+#   ignore_paths: [".veriloop/reports/**"]

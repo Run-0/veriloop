@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from veriloop.config import PolicyBundle, match_glob
+from veriloop.config import PolicyBundle, match_any_glob, match_glob
 from veriloop.gates.base import Finding, GateResult
 from veriloop.git_utils import DiffFile, list_tracked_and_untracked_files
 
@@ -15,15 +15,68 @@ _CONTRACT_SIGNAL_RE = re.compile(
     r'NOT\s+NULL|ALTER\s+TABLE|CREATE\s+TABLE|ADD\s+COLUMN|DROP\s+COLUMN|'
     r'\bMAX_[A-Z0-9_]+\b|\bMIN_[A-Z0-9_]+\b|\bmaxLength\b|\bmax_length\b|\bmin_length\b|'
     r'@Size\b|@NotNull\b|@NotBlank\b|@NotEmpty\b|@JsonProperty\b|@SerializedName\b|@Column\b|'
+    r'@(?:Get|Post|Put|Delete|Patch|Request)Mapping\b|'
+    r'@(?:router|app|bp)\.(?:get|post|put|delete|patch|api_route|route)\b|'
+    r'\b(?:router|app)\.(?:get|post|put|delete|patch)\s*\(|'
+    r'["\'`]/api/[^\s"\'`]+["\'`]|'
     r'\bColumn\s*\(|\bField\s*\(|\bPydantic\b|\bBaseModel\b|\bTypedDict\b|@dataclass\b|'
     r'\.max\s*\(|\benum\b|\binterface\s+\w+|\btype\s+\w+\s*=|\bmessage\s+\w+|'
     r'\brecord\s+[A-Z]\w*\s*\(|\bclass\s+\w*(?:Request|Response|Dto|DTO|Payload|Event|Contract|Schema)\b|'
     r'json:"[^"]+"|'
     r'\berror_code\b|\berrorCode\b|\bstatus_code\b|\bstatusCode\b|\bhttp_status\b|\bHttpStatus\b|'
     r'\bstatus["\']?\s*[:=]|\bis[A-Z]\w*Error\b|\bHTTP_[1-5]\d{2}\b|\.status\s*\(\s*[1-5]\d{2}\s*\)|'
-    r'\bexport\s+(?:async\s+)?(?:const|function|enum|interface|type|class)\s+[A-Za-z_]\w*|'
+    r'\bexport\s+(?:enum|interface|type)\s+[A-Za-z_]\w*|'
+    r'\bexport\s+(?:async\s+)?(?:function|const|class)\s+(?:(?:fetch|api|request|submit|create|update|delete|patch|post|put|get|send|sync|load|save|use\w*(?:Api|Http|Client))[A-Z]\w*|\w*(?:Api|Client|Contract|Dto|DTO|Endpoint|Error|Event|Http|Payload|Request|Response|Route|Schema|Service)\b)|'
     r'\bconst\s+[A-Z][A-Z0-9_]{2,}\s*=)'
 )
+
+_UI_HELPER_CODE_EXTS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte"})
+_SCHEMA_PATH_TOKENS = ("/types/", "/dto/", "/schema/", "/schemas/", "/contracts/", "/models/")
+_UI_HELPER_EXPORT_RE = re.compile(
+    r"^\s*export\s+(?:"
+    r"(?:async\s+)?function\s+(?:format|display|render|label|badge|style|class|icon|color|pluralize|truncate|capitalize|clamp|debounce|throttle|humanize|pretty|sanitize|escape|strip|toDisplay|getDisplay|buildCss|cssClass)[A-Za-z0-9_]*\b|"
+    r"const\s+(?:format|display|render|label|badge|style|class|icon|color|pluralize|truncate|capitalize|clamp|debounce|throttle|humanize|pretty)[A-Za-z0-9_]*\b|"
+    r"(?:default\s+)?\{[^}]*\}\s*from\s+['\"][^'\"]+['\"]"
+    r")"
+)
+_GENERIC_EXPORT_RE = re.compile(r"^\s*export\s+")
+
+
+def _is_comment_or_blank(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return True
+    return stripped.startswith(("//", "#", "--", "/*", "*", "*/", "<!--"))
+
+
+def _is_non_contract_noise_diff(touched_dfs: list[DiffFile]) -> bool:
+    """Return True when touched diffs only contain comments/whitespace or pure UI/formatter helpers."""
+    meaningful_lines: list[tuple[str, str]] = []
+    for df in touched_dfs:
+        for _, txt in df.added_lines + df.deleted_lines:
+            if not _is_comment_or_blank(txt):
+                meaningful_lines.append((df.path, txt))
+    if not meaningful_lines:
+        return True
+
+    # Check if all touched files are non-schema frontend/JS code files editing pure UI/formatting helpers
+    for df in touched_dfs:
+        posix = df.path.lower()
+        ext = Path(posix).suffix
+        if ext not in _UI_HELPER_CODE_EXTS:
+            return False
+        if any(tok in f"/{posix}" for tok in _SCHEMA_PATH_TOKENS):
+            return False
+
+    export_lines = [txt for _, txt in meaningful_lines if _GENERIC_EXPORT_RE.match(txt)]
+    if export_lines and all(_UI_HELPER_EXPORT_RE.match(txt) for txt in export_lines):
+        # Ensure no changed line references HTTP/API transport primitives
+        if not any(
+            re.search(r"\b(?:fetch|axios|XMLHttpRequest|WebSocket|EventSource)\s*\(|/api/", txt)
+            for _, txt in meaningful_lines
+        ):
+            return True
+    return False
 
 
 def run_gate4(
@@ -56,6 +109,8 @@ def run_gate4(
             continue
         group_name = str(group.get("name", "unnamed-contract"))
         watch_globs = [str(g) for g in group.get("watch_globs", []) if str(g).strip()]
+        exclude_globs = [str(g) for g in (group.get("exclude_globs") or []) if str(g).strip()]
+        require_signals = bool(group.get("require_contract_signals", False))
         if not watch_globs:
             continue
 
@@ -63,10 +118,18 @@ def run_gate4(
         layer_files: dict[str, list[str]] = {}
         changed_layers: dict[str, list[str]] = {}
         for pat in watch_globs:
-            matched_repo = [f for f in repo_files if match_glob(f, pat)]
+            matched_repo = [
+                f
+                for f in repo_files
+                if match_glob(f, pat) and not (exclude_globs and match_any_glob(f, exclude_globs))
+            ]
             if matched_repo:
                 layer_files[pat] = matched_repo
-            matched_changed = [p for p in changed_by_path if match_glob(p, pat)]
+            matched_changed = [
+                p
+                for p in changed_by_path
+                if match_glob(p, pat) and not (exclude_globs and match_any_glob(p, exclude_globs))
+            ]
             if matched_changed:
                 changed_layers[pat] = matched_changed
 
@@ -74,6 +137,7 @@ def run_gate4(
             continue
 
         touched_files = sorted({p for paths in changed_layers.values() for p in paths})
+        touched_dfs = [changed_by_path[p] for p in touched_files]
         touched_set = set(touched_files)
         unchanged_by_layer: dict[str, list[str]] = {}
         for pat in watch_globs:
@@ -102,10 +166,15 @@ def run_gate4(
         for path in touched_files:
             df = changed_by_path[path]
             for _, txt in df.added_lines + df.deleted_lines:
+                if _is_comment_or_blank(txt):
+                    continue
                 for m in _CONTRACT_SIGNAL_RE.finditer(txt):
                     tok = m.group(0)
                     if tok not in signals:
                         signals.append(tok)
+
+        if not signals and (require_signals or _is_non_contract_noise_diff(touched_dfs)):
+            continue
 
         pair_record = {
             "group": group_name,

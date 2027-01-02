@@ -121,6 +121,8 @@ _ARCH_TOP_KEYS = frozenset(
         "scope_guard",
         "contract_groups",
         "semgrep",
+        "doc_guard",
+        "hygiene_tools",
         "fast_full_graph_max_source_files",
         "detect_file_cycles",
         "file_cycle_level",
@@ -149,7 +151,23 @@ _ARCH_SECTION_KEYS: dict[str, frozenset[str]] = {
         }
     ),
     "semgrep": frozenset({"enabled", "rule_dirs", "fail_on_severity"}),
+    "doc_guard": frozenset(
+        {
+            "enabled",
+            "level",
+            "check_paths",
+            "ignore_paths",
+            "agents_md_max_lines",
+            "agents_md_max_bytes",
+            "check_backtick_paths",
+            "sync_docs_level",
+        }
+    ),
+    "hygiene_tools": frozenset({"enabled", "tools", "timeout_sec"}),
 }
+_HYGIENE_TOOL_KEYS = frozenset(
+    {"name", "enabled", "level", "paths", "exclude_paths", "run_in_fast", "args", "timeout_sec", "cwd"}
+)
 _FILE_SIZE_RATCHET_KEYS = frozenset(
     {
         "enabled",
@@ -163,7 +181,13 @@ _FILE_SIZE_RATCHET_KEYS = frozenset(
 _ARCH_MODULE_KEYS = frozenset(
     {"name", "paths", "allow_imports_from", "forbid_imports_from", "adr", "description"}
 )
-_ARCH_CONTRACT_GROUP_KEYS = frozenset({"name", "watch_globs", "description"})
+_ARCH_CONTRACT_GROUP_KEYS = frozenset(
+    {"name", "watch_globs", "exclude_globs", "require_contract_signals", "description"}
+)
+_RULES_INDEX_TOP_KEYS = frozenset({"version", "scopes"})
+_RULES_INDEX_SCOPE_KEYS = frozenset(
+    {"id", "paths", "rule_files", "pitfall_tags", "sync_docs", "sync_docs_level", "description"}
+)
 
 
 def _check_unknown_keys(
@@ -510,6 +534,137 @@ def validate_architecture_dict(raw: dict[str, Any] | None) -> list[str]:
                 _check_unknown_keys(
                     grp, _ARCH_CONTRACT_GROUP_KEYS, f"{ARCH_REL_PATH}:contract_groups[{idx}]", warnings
                 )
+                for gkey in ("watch_globs", "exclude_globs"):
+                    if gkey in grp and grp.get(gkey) is not None and not isinstance(grp.get(gkey), list):
+                        warnings.append(
+                            f"{ARCH_REL_PATH}:contract_groups[{idx}].{gkey}: expected list."
+                        )
+                if "require_contract_signals" in grp:
+                    _coerce_bool(
+                        grp.get("require_contract_signals"),
+                        f"{ARCH_REL_PATH}:contract_groups[{idx}].require_contract_signals",
+                        False,
+                        warnings,
+                    )
+
+    doc_guard = raw.get("doc_guard")
+    if isinstance(doc_guard, dict):
+        if "enabled" in doc_guard:
+            _coerce_bool(doc_guard.get("enabled"), f"{ARCH_REL_PATH}:doc_guard.enabled", True, warnings)
+        if "check_backtick_paths" in doc_guard and doc_guard.get("check_backtick_paths") is not None:
+            cbp = doc_guard.get("check_backtick_paths")
+            if isinstance(cbp, bool):
+                pass
+            elif isinstance(cbp, str) and cbp.strip().lower() in ("maps", "all", "off", "none", "false", "true"):
+                pass
+            else:
+                warnings.append(
+                    f"{ARCH_REL_PATH}:doc_guard.check_backtick_paths: invalid value {cbp!r} "
+                    "(expected 'maps', 'all', 'off', or boolean); using 'maps'."
+                )
+        if "agents_md_max_lines" in doc_guard:
+            _coerce_int(
+                doc_guard.get("agents_md_max_lines"),
+                f"{ARCH_REL_PATH}:doc_guard.agents_md_max_lines",
+                100,
+                warnings,
+                min_value=1,
+            )
+        if "agents_md_max_bytes" in doc_guard:
+            _coerce_int(
+                doc_guard.get("agents_md_max_bytes"),
+                f"{ARCH_REL_PATH}:doc_guard.agents_md_max_bytes",
+                4096,
+                warnings,
+                min_value=1,
+            )
+        if "level" in doc_guard and doc_guard.get("level") is not None:
+            dg_lvl = doc_guard.get("level")
+            if not isinstance(dg_lvl, str) or dg_lvl.strip().upper() not in ("ERROR", "WARNING"):
+                warnings.append(
+                    f"{ARCH_REL_PATH}:doc_guard.level: invalid level {dg_lvl!r} (expected 'ERROR' or 'WARNING'); using 'WARNING'."
+                )
+        if "sync_docs_level" in doc_guard and doc_guard.get("sync_docs_level") is not None:
+            sd_lvl = doc_guard.get("sync_docs_level")
+            if not isinstance(sd_lvl, str) or sd_lvl.strip().upper() not in ("ERROR", "WARNING", "INFO"):
+                warnings.append(
+                    f"{ARCH_REL_PATH}:doc_guard.sync_docs_level: invalid level {sd_lvl!r} "
+                    "(expected 'ERROR', 'WARNING', or 'INFO'); using 'WARNING'."
+                )
+        for gkey in ("check_paths", "ignore_paths"):
+            if gkey in doc_guard and doc_guard.get(gkey) is not None and not isinstance(doc_guard.get(gkey), list):
+                warnings.append(f"{ARCH_REL_PATH}:doc_guard.{gkey}: expected list.")
+
+    hygiene_tools = raw.get("hygiene_tools")
+    if isinstance(hygiene_tools, dict):
+        if "enabled" in hygiene_tools:
+            _coerce_bool(
+                hygiene_tools.get("enabled"),
+                f"{ARCH_REL_PATH}:hygiene_tools.enabled",
+                False,
+                warnings,
+            )
+        if "timeout_sec" in hygiene_tools:
+            _coerce_int(
+                hygiene_tools.get("timeout_sec"),
+                f"{ARCH_REL_PATH}:hygiene_tools.timeout_sec",
+                60,
+                warnings,
+                min_value=1,
+            )
+        raw_tools = hygiene_tools.get("tools")
+        if raw_tools is not None:
+            if not isinstance(raw_tools, list):
+                warnings.append(f"{ARCH_REL_PATH}:hygiene_tools.tools: expected list.")
+            else:
+                for idx, entry in enumerate(raw_tools):
+                    if isinstance(entry, str):
+                        continue
+                    if not isinstance(entry, dict):
+                        warnings.append(
+                            f"{ARCH_REL_PATH}:hygiene_tools.tools[{idx}]: expected string or mapping."
+                        )
+                        continue
+                    _check_unknown_keys(
+                        entry,
+                        _HYGIENE_TOOL_KEYS,
+                        f"{ARCH_REL_PATH}:hygiene_tools.tools[{idx}]",
+                        warnings,
+                    )
+                    if "enabled" in entry:
+                        _coerce_bool(
+                            entry.get("enabled"),
+                            f"{ARCH_REL_PATH}:hygiene_tools.tools[{idx}].enabled",
+                            True,
+                            warnings,
+                        )
+                    if "run_in_fast" in entry:
+                        _coerce_bool(
+                            entry.get("run_in_fast"),
+                            f"{ARCH_REL_PATH}:hygiene_tools.tools[{idx}].run_in_fast",
+                            False,
+                            warnings,
+                        )
+                    if "timeout_sec" in entry:
+                        _coerce_int(
+                            entry.get("timeout_sec"),
+                            f"{ARCH_REL_PATH}:hygiene_tools.tools[{idx}].timeout_sec",
+                            60,
+                            warnings,
+                            min_value=1,
+                        )
+                    if "level" in entry and entry.get("level") is not None:
+                        tlvl = entry.get("level")
+                        if not isinstance(tlvl, str) or tlvl.strip().upper() not in ("ERROR", "WARNING"):
+                            warnings.append(
+                                f"{ARCH_REL_PATH}:hygiene_tools.tools[{idx}].level: invalid level {tlvl!r} "
+                                "(expected 'ERROR' or 'WARNING'); using 'WARNING'."
+                            )
+                    for lkey in ("paths", "exclude_paths", "args"):
+                        if lkey in entry and entry.get(lkey) is not None and not isinstance(entry.get(lkey), list):
+                            warnings.append(
+                                f"{ARCH_REL_PATH}:hygiene_tools.tools[{idx}].{lkey}: expected list."
+                            )
 
     reg_dirs = raw.get("registered_top_dirs")
     if reg_dirs is not None and not isinstance(reg_dirs, list):
@@ -548,6 +703,44 @@ def validate_architecture_dict(raw: dict[str, Any] | None) -> list[str]:
             f"{ARCH_REL_PATH}:path_aliases: expected mapping, got {type(path_aliases).__name__}."
         )
 
+    return warnings
+
+
+def validate_rules_index_dict(raw: dict[str, Any] | None) -> list[str]:
+    """Validate `.veriloop/rules/_index.yaml` keys and core types, returning non-blocking warnings."""
+    warnings: list[str] = []
+    if not raw:
+        return warnings
+    if not isinstance(raw, dict):
+        return [f"{RULES_INDEX_REL_PATH}: expected YAML mapping at root."]
+
+    _check_unknown_keys(raw, _RULES_INDEX_TOP_KEYS, RULES_INDEX_REL_PATH, warnings)
+    scopes = raw.get("scopes")
+    if scopes is not None:
+        if not isinstance(scopes, list):
+            warnings.append(
+                f"{RULES_INDEX_REL_PATH}:scopes: expected list, got {type(scopes).__name__}."
+            )
+        else:
+            for idx, scope in enumerate(scopes):
+                if not isinstance(scope, dict):
+                    warnings.append(f"{RULES_INDEX_REL_PATH}:scopes[{idx}]: expected mapping.")
+                    continue
+                _check_unknown_keys(
+                    scope, _RULES_INDEX_SCOPE_KEYS, f"{RULES_INDEX_REL_PATH}:scopes[{idx}]", warnings
+                )
+                for lkey in ("paths", "rule_files", "pitfall_tags", "sync_docs"):
+                    if lkey in scope and scope.get(lkey) is not None and not isinstance(scope.get(lkey), list):
+                        warnings.append(
+                            f"{RULES_INDEX_REL_PATH}:scopes[{idx}].{lkey}: expected list."
+                        )
+                if "sync_docs_level" in scope and scope.get("sync_docs_level") is not None:
+                    lvl = scope.get("sync_docs_level")
+                    if not isinstance(lvl, str) or lvl.strip().upper() not in ("ERROR", "WARNING", "INFO"):
+                        warnings.append(
+                            f"{RULES_INDEX_REL_PATH}:scopes[{idx}].sync_docs_level: invalid level {lvl!r} "
+                            "(expected 'ERROR', 'WARNING', or 'INFO'); using 'WARNING'."
+                        )
     return warnings
 
 
@@ -927,6 +1120,8 @@ def load_policy(
     dism_text, dism_src = _read_policy_text(repo_root, DISMISSED_REL_PATH, base_ref, read_from_base)
     arch_data = _safe_load_yaml(arch_text)
     arch_warnings = validate_architecture_dict(arch_data)
+    idx_data = _safe_load_yaml(idx_text)
+    idx_warnings = validate_rules_index_dict(idx_data)
 
     sources = {s for s in (profile_src, arch_src, idx_src, dism_src) if s != "missing"}
     if "base" in sources and base_ref:
@@ -966,7 +1161,7 @@ def load_policy(
         repo_root=repo_root,
         profile=profile,
         architecture=arch_data,
-        rules_index=_safe_load_yaml(idx_text),
+        rules_index=idx_data,
         dismissed_entries=parse_dismissed_md(dism_text),
         policy_source=policy_source,
         base_ref=base_ref,
@@ -975,5 +1170,5 @@ def load_policy(
         policy_modified_in_diff=modified_policy,
         codeowners_rules=codeowners_rules,
         profile_cfg=profile_cfg,
-        config_warnings=profile_warnings + arch_warnings,
+        config_warnings=profile_warnings + arch_warnings + idx_warnings,
     )

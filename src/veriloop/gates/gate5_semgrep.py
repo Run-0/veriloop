@@ -9,7 +9,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from veriloop.config import PolicyBundle
+from veriloop.adapters.hygiene import get_hygiene_adapter
+from veriloop.config import PolicyBundle, match_any_glob
 from veriloop.gates.base import Finding, GateResult
 from veriloop.gates.pattern_engine import run_pattern_engine
 from veriloop.git_utils import DiffFile, list_files_at_ref, read_file_at_ref, ref_exists, to_posix
@@ -188,6 +189,116 @@ def _run_semgrep_leg(
     )
 
 
+def _run_hygiene_leg(
+    repo_root: Path,
+    policy: PolicyBundle,
+    changes: list[DiffFile],
+    *,
+    mode: str,
+) -> tuple[list[Finding], dict[str, Any], list[str], list[str]]:
+    """Run opt-in language dead-code / unused-dependency adapters with graceful degradation."""
+    ht_cfg = (policy.architecture or {}).get("hygiene_tools") or {}
+    if not isinstance(ht_cfg, dict) or ht_cfg.get("enabled") is not True:
+        return [], {"hygiene_tools_enabled": False, "hygiene_tools_ran": []}, [], []
+
+    raw_tools = ht_cfg.get("tools") or []
+    if not isinstance(raw_tools, list) or not raw_tools:
+        return [], {"hygiene_tools_enabled": True, "hygiene_tools_ran": []}, [], []
+
+    default_timeout = int(ht_cfg.get("timeout_sec") or 60)
+    findings: list[Finding] = []
+    notes: list[str] = []
+    warnings: list[str] = []
+    ran_tools: list[str] = []
+
+    for entry in raw_tools:
+        if isinstance(entry, str):
+            t_name = entry.strip()
+            t_cfg: dict[str, Any] = {}
+        elif isinstance(entry, dict):
+            if entry.get("enabled") is False:
+                continue
+            t_name = str(entry.get("name") or "").strip()
+            t_cfg = entry
+        else:
+            continue
+
+        if not t_name:
+            continue
+        adapter = get_hygiene_adapter(t_name)
+        if adapter is None:
+            warnings.append(f"hygiene_tools: unknown tool adapter '{t_name}' (ignored).")
+            continue
+
+        run_in_fast = (
+            bool(t_cfg["run_in_fast"])
+            if "run_in_fast" in t_cfg and t_cfg["run_in_fast"] is not None
+            else adapter.default_run_in_fast
+        )
+        if mode == "fast" and not run_in_fast:
+            notes.append(f"{adapter.name} deferred to --full")
+            continue
+
+        raw_lvl = str(t_cfg.get("level") or "WARNING").upper().strip()
+        level = raw_lvl if raw_lvl in ("ERROR", "WARNING") else "WARNING"
+        extra_args = [str(a) for a in (t_cfg.get("args") or []) if str(a).strip()]
+        timeout_sec = int(t_cfg.get("timeout_sec") or default_timeout)
+        cwd = str(t_cfg["cwd"]).strip() if t_cfg.get("cwd") else None
+        inc_paths = [str(p) for p in (t_cfg.get("paths") or []) if str(p).strip()]
+        exc_paths = [str(p) for p in (t_cfg.get("exclude_paths") or []) if str(p).strip()]
+
+        if mode == "fast":
+            targets = [
+                to_posix(c.path)
+                for c in changes
+                if not c.is_deleted
+                and (repo_root / c.path).is_file()
+                and (not adapter.supported_extensions or Path(c.path).suffix.lower() in adapter.supported_extensions)
+                and (not inc_paths or match_any_glob(c.path, inc_paths))
+                and (not exc_paths or not match_any_glob(c.path, exc_paths))
+            ]
+            if not targets:
+                continue
+        else:
+            targets = inc_paths if inc_paths else []
+
+        issues, note = adapter.run(
+            repo_root,
+            targets,
+            level=level,
+            extra_args=extra_args,
+            timeout_sec=timeout_sec,
+            cwd=cwd,
+        )
+        ran_tools.append(adapter.name)
+        if note:
+            notes.append(note)
+        for iss in issues:
+            if exc_paths and match_any_glob(iss.file, exc_paths):
+                continue
+            findings.append(
+                Finding(
+                    gate="gate-5-rules",
+                    rule_id=f"hygiene:{iss.tool}:{iss.code}",
+                    level=iss.level,
+                    file=iss.file,
+                    line=iss.line,
+                    message=iss.message,
+                    remediation_hint=iss.remediation_hint,
+                    related_docs=[".veriloop/arch/architecture.yaml"],
+                    escalate_to_signoff=(iss.level == "WARNING"),
+                    owners=policy.resolve_owners(iss.file),
+                )
+            )
+
+    return (
+        findings,
+        {"hygiene_tools_enabled": True, "hygiene_tools_ran": ran_tools, "hygiene_notes": notes},
+        notes,
+        warnings,
+    )
+
+
 def run_gate5(
     repo_root: Path,
     policy: PolicyBundle,
@@ -196,13 +307,16 @@ def run_gate5(
     mode: str = "fast",
     all_files: list[str] | None = None,
 ) -> GateResult:
-    """Execute Gate 5 (`gate-5-rules`): native zero-dep pattern rules + optional Semgrep."""
+    """Execute Gate 5 (`gate-5-rules`): native zero-dep pattern rules + optional Semgrep & hygiene adapters."""
     gate_name = "gate-5-rules"
 
     pattern_findings, pattern_meta, pattern_warnings = run_pattern_engine(
         repo_root, policy, changes, mode=mode, all_files=all_files
     )
     semgrep_findings, semgrep_meta, semgrep_note = _run_semgrep_leg(
+        repo_root, policy, changes, mode=mode
+    )
+    hygiene_findings, hygiene_meta, hygiene_notes, hygiene_warnings = _run_hygiene_leg(
         repo_root, policy, changes, mode=mode
     )
 
@@ -213,22 +327,24 @@ def run_gate5(
         pattern_meta.get("pattern_rule_files")
     )
     has_semgrep = bool(semgrep_meta.get("rule_files"))
+    has_hygiene = bool(hygiene_meta.get("hygiene_tools_ran")) or bool(hygiene_notes)
 
     combined_meta: dict[str, Any] = {
         **semgrep_meta,
         **pattern_meta,
-        "config_warnings": pattern_warnings,
+        **hygiene_meta,
+        "config_warnings": pattern_warnings + hygiene_warnings,
     }
 
-    if not has_patterns and not has_semgrep:
+    if not has_patterns and not has_semgrep and not has_hygiene:
         return GateResult(
             gate=gate_name,
             status="skipped",
-            summary=f"Skipped (no pattern or Semgrep rules configured).{pending_suffix}",
+            summary=f"Skipped (no pattern, Semgrep, or hygiene rules configured).{pending_suffix}",
             metadata=combined_meta,
         )
 
-    if not has_patterns and semgrep_meta.get("semgrep_installed") is False:
+    if not has_patterns and not has_hygiene and semgrep_meta.get("semgrep_installed") is False:
         return GateResult(
             gate=gate_name,
             status="skipped",
@@ -240,7 +356,7 @@ def run_gate5(
             metadata=combined_meta,
         )
 
-    all_findings = pattern_findings + semgrep_findings
+    all_findings = pattern_findings + semgrep_findings + hygiene_findings
     errors = sum(1 for f in all_findings if f.level == "ERROR")
     warnings = sum(1 for f in all_findings if f.level == "WARNING")
     status = "fail" if errors else ("warn" if warnings else "pass")
@@ -253,6 +369,7 @@ def run_gate5(
         )
     if semgrep_note:
         parts.append(semgrep_note)
+    parts.extend(hygiene_notes)
     engine_desc = " + ".join(parts) if parts else "rules"
     return GateResult(
         gate=gate_name,

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from veriloop.config import (
@@ -18,6 +20,9 @@ from veriloop.git_utils import (
     get_ci_pr_text_fields,
     get_commit_messages,
     get_dirty_paths,
+    get_merge_base,
+    read_file_at_ref,
+    ref_exists,
 )
 
 _ARCH_BRACKET_TAGS = ("[arch-change]", "[guardrail-update]")
@@ -114,6 +119,199 @@ def _matches_skip_marker(line_text: str, marker: str) -> bool:
     return marker in cleaned
 
 
+_UNITTEST_STRONG_METHODS = frozenset(
+    {
+        "assertEqual",
+        "assertNotEqual",
+        "assertAlmostEqual",
+        "assertNotAlmostEqual",
+        "assertIn",
+        "assertNotIn",
+        "assertRaises",
+        "assertRaisesRegex",
+        "assertDictEqual",
+        "assertListEqual",
+        "assertTupleEqual",
+        "assertSetEqual",
+        "assertSequenceEqual",
+        "assertMultiLineEqual",
+        "assertCountEqual",
+        "assertRegex",
+        "assertNotRegex",
+        "assertGreater",
+        "assertGreaterEqual",
+        "assertLess",
+        "assertLessEqual",
+        "assertIsInstance",
+        "assertNotIsInstance",
+        "assertIs",
+        "assertIsNot",
+    }
+)
+
+
+@dataclass
+class _PyAssertStats:
+    strong: int = 0
+    weak: int = 0
+    tautology: int = 0
+    weak_lines: list[int] = field(default_factory=list)
+
+
+def _is_none_const(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _is_truthy_const(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and bool(node.value)
+
+
+def _classify_py_expr_strength(expr: ast.AST) -> str:
+    """Classify a Python `assert <expr>` into `tautology`, `weak`, `strong`, or `neutral`."""
+    if _is_truthy_const(expr):
+        return "tautology"
+    if isinstance(expr, ast.Compare):
+        if len(expr.ops) == 1:
+            op = expr.ops[0]
+            comp = expr.comparators[0]
+            if isinstance(op, (ast.IsNot, ast.NotEq)) and (
+                _is_none_const(comp) or _is_none_const(expr.left)
+            ):
+                return "weak"
+        return "strong"
+    if isinstance(expr, ast.BoolOp):
+        parts = [_classify_py_expr_strength(v) for v in expr.values]
+        if "strong" in parts:
+            return "strong"
+        if all(p == "tautology" for p in parts):
+            return "tautology"
+        if "weak" in parts:
+            return "weak"
+        return "neutral"
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        fname = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+        if fname in ("isinstance", "issubclass", "any", "all"):
+            return "strong"
+    return "neutral"
+
+
+def _collect_py_func_asserts(source: str) -> dict[str, _PyAssertStats] | None:
+    """Parse Python test source and return per-function assertion strength statistics."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+
+    stats_by_func: dict[str, _PyAssertStats] = {}
+
+    def _record_stmt(node: ast.AST, bucket: _PyAssertStats) -> None:
+        if isinstance(node, ast.Assert):
+            kind = _classify_py_expr_strength(node.test)
+            if kind == "strong":
+                bucket.strong += 1
+            elif kind == "tautology":
+                bucket.tautology += 1
+                bucket.weak_lines.append(getattr(node, "lineno", 1))
+            elif kind == "weak":
+                bucket.weak += 1
+                bucket.weak_lines.append(getattr(node, "lineno", 1))
+            return
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute):
+                attr = func.attr
+                if attr in _UNITTEST_STRONG_METHODS:
+                    bucket.strong += 1
+                elif attr == "raises" and isinstance(func.value, ast.Name) and func.value.id == "pytest":
+                    bucket.strong += 1
+                elif attr == "assertIsNotNone":
+                    bucket.weak += 1
+                    bucket.weak_lines.append(getattr(node, "lineno", 1))
+                elif attr == "assertTrue" and node.args and _is_truthy_const(node.args[0]):
+                    bucket.tautology += 1
+                    bucket.weak_lines.append(getattr(node, "lineno", 1))
+                elif attr == "assertFalse" and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value is False:
+                    bucket.tautology += 1
+                    bucket.weak_lines.append(getattr(node, "lineno", 1))
+
+    def _walk_body(nodes: list[ast.AST], bucket: _PyAssertStats) -> None:
+        for stmt in nodes:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            for child in ast.walk(stmt):
+                if isinstance(child, (ast.Assert, ast.Call)):
+                    _record_stmt(child, bucket)
+
+    def _visit_scope(body: list[ast.AST], prefix: str) -> None:
+        mod_bucket = stats_by_func.setdefault(prefix or "<module>", _PyAssertStats())
+        for stmt in body:
+            if isinstance(stmt, ast.ClassDef):
+                cls_prefix = f"{prefix}.{stmt.name}" if prefix else stmt.name
+                _visit_scope(stmt.body, cls_prefix)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_name = f"{prefix}.{stmt.name}" if prefix else stmt.name
+                fn_bucket = stats_by_func.setdefault(fn_name, _PyAssertStats())
+                _walk_body(stmt.body, fn_bucket)
+                # Also capture nested helper functions inside tests under their own qualified key
+                for inner in stmt.body:
+                    if isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        inner_name = f"{fn_name}.{inner.name}"
+                        inner_bucket = stats_by_func.setdefault(inner_name, _PyAssertStats())
+                        _walk_body(inner.body, inner_bucket)
+            else:
+                for child in ast.walk(stmt):
+                    if isinstance(child, (ast.Assert, ast.Call)):
+                        _record_stmt(child, mod_bucket)
+
+    _visit_scope(tree.body, "")
+    return stats_by_func
+
+
+def _detect_python_ast_weakening(
+    base_source: str,
+    head_source: str,
+    added_line_numbers: set[int],
+) -> tuple[bool, int | None, str | None]:
+    """Compare per-function AST assertion strength between base and head Python test files.
+
+    Returns `(used_ast, weakening_line, function_name)`. When `used_ast` is False,
+    caller should fall back to diff-based net-delta heuristic.
+    """
+    base_stats = _collect_py_func_asserts(base_source)
+    head_stats = _collect_py_func_asserts(head_source)
+    if base_stats is None or head_stats is None:
+        return False, None, None
+
+    # 1. Per-function comparison for functions present in both base and head
+    for fn_name, b_st in base_stats.items():
+        h_st = head_stats.get(fn_name)
+        if h_st is None:
+            continue
+        b_weak_total = b_st.weak + b_st.tautology
+        h_weak_total = h_st.weak + h_st.tautology
+        if h_st.strong < b_st.strong and h_weak_total > b_weak_total:
+            added_weak = [ln for ln in h_st.weak_lines if ln in added_line_numbers]
+            target_line = added_weak[0] if added_weak else (h_st.weak_lines[0] if h_st.weak_lines else 1)
+            return True, target_line, fn_name
+
+    # 2. Fallback when test functions were renamed/replaced: compare removed vs added functions
+    removed_strong = sum(st.strong for fn, st in base_stats.items() if fn not in head_stats)
+    added_fn_strong = sum(st.strong for fn, st in head_stats.items() if fn not in base_stats)
+    added_fn_weak_lines = [
+        ln
+        for fn, st in head_stats.items()
+        if fn not in base_stats
+        for ln in st.weak_lines
+    ]
+    if removed_strong > added_fn_strong and added_fn_weak_lines:
+        added_weak = [ln for ln in added_fn_weak_lines if ln in added_line_numbers]
+        target_line = added_weak[0] if added_weak else added_fn_weak_lines[0]
+        return True, target_line, None
+
+    return True, None, None
+
+
 def run_gate2(
     repo_root: Path,
     policy: PolicyBundle,
@@ -128,6 +326,16 @@ def run_gate2(
     text_sources = get_commit_messages(repo_root, base_ref) + get_ci_pr_text_fields()
     pr_labels_lower = {lbl.strip().lower() for lbl in get_ci_pr_labels()}
     dirty_paths = get_dirty_paths(repo_root)
+    diff_base_resolved = False
+    diff_base: str | None = None
+
+    def _get_diff_base() -> str | None:
+        nonlocal diff_base_resolved, diff_base
+        if not diff_base_resolved:
+            diff_base_resolved = True
+            if base_ref and ref_exists(repo_root, base_ref):
+                diff_base = get_merge_base(repo_root, base_ref, "HEAD") or base_ref
+        return diff_base
 
     has_arch_tag = _has_tag(text_sources, _ARCH_BRACKET_TAGS) or bool(pr_labels_lower & _ARCH_PR_LABELS)
     has_test_tag = _has_tag(text_sources, _TEST_BRACKET_TAGS) or bool(pr_labels_lower & _TEST_PR_LABELS)
@@ -442,19 +650,48 @@ def run_gate2(
                     )
                 )
 
-        had_strong = any(_STRONG_ASSERT_RE.search(txt) for _, txt in cleaned_deleted)
-        weak_lines = [ln for ln, txt in cleaned_added if _WEAK_ASSERT_RE.search(txt)]
-        if had_strong and weak_lines:
+        weakening_line: int | None = None
+        weakening_fn: str | None = None
+        used_ast_weakening = False
+
+        if path.endswith(".py") and diff_file.status in ("M", "R"):
+            resolved_diff_base = _get_diff_base()
+            if resolved_diff_base:
+                lookup_path = (
+                    diff_file.old_path if (diff_file.status == "R" and diff_file.old_path) else path
+                )
+                base_src = read_file_at_ref(repo_root, resolved_diff_base, lookup_path)
+                head_file = repo_root / path
+                if base_src is not None and head_file.is_file():
+                    try:
+                        head_src = head_file.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        head_src = None
+                    if head_src is not None:
+                        added_ln_set = {ln for ln, _ in diff_file.added_lines}
+                        used_ast_weakening, weakening_line, weakening_fn = _detect_python_ast_weakening(
+                            base_src, head_src, added_ln_set
+                        )
+
+        if not used_ast_weakening:
+            deleted_strong = sum(1 for _, txt in cleaned_deleted if _STRONG_ASSERT_RE.search(txt))
+            added_strong = sum(1 for _, txt in cleaned_added if _STRONG_ASSERT_RE.search(txt))
+            weak_lines = [ln for ln, txt in cleaned_added if _WEAK_ASSERT_RE.search(txt)]
+            if deleted_strong > added_strong and weak_lines:
+                weakening_line = weak_lines[0]
+
+        if weakening_line is not None:
+            fn_note = f" in `{weakening_fn}`" if weakening_fn else ""
             findings.append(
                 Finding(
                     gate=gate_name,
                     rule_id="integrity:assertion-weakening",
                     level="WARNING",
                     file=path,
-                    line=weak_lines[0],
+                    line=weakening_line,
                     message=(
-                        f"Possible assertion weakening in '{path}:{weak_lines[0]}': exact/value assertions "
-                        "were removed while broad existence/tautology assertions were added."
+                        f"Possible assertion weakening{fn_note} in '{path}:{weakening_line}': exact/value "
+                        "assertions dropped while broad existence/tautology assertions were added."
                     ),
                     remediation_hint=(
                         "Prefer exact value/equality assertions (`assertEqual`, `==`, `toBe`, `toEqual`) "

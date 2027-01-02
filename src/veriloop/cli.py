@@ -50,12 +50,27 @@ def _cmd_check(args: argparse.Namespace) -> int:
         Path(args.path) if args.path else None,
         mode=mode,
         base=args.base,
+        strict=args.strict,
         test_cmd=args.test_cmd,
         test_timeout=args.test_timeout,
         sarif_path=Path(args.sarif) if args.sarif else None,
         json_path=Path(args.json) if args.json else None,
     )
     print(report.format_terminal())
+    return report.exit_code
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from veriloop.gates.doctor import run_doctor
+
+    report = run_doctor(
+        Path(args.path) if args.path else None,
+        strict=args.strict,
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(report.format_terminal())
     return report.exit_code
 
 
@@ -348,6 +363,11 @@ def build_parser() -> argparse.ArgumentParser:
     mode_grp.add_argument("--fast", action="store_true", help="Fast incremental mode (default).")
     mode_grp.add_argument("--full", action="store_true", help="Full repository scan mode.")
     p_check.add_argument("--base", default=None, help="Base Git ref (e.g. main, origin/main).")
+    p_check.add_argument(
+        "--strict",
+        action="store_true",
+        help="Upgrade Gate 6 doc-hygiene & sync_docs warnings to blocking ERRORs.",
+    )
     p_check.add_argument("--test-cmd", default=None, help="Optional test suite command to record.")
     p_check.add_argument(
         "--test-timeout",
@@ -468,6 +488,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rc.add_argument("--path", default=None, help="Repository path (defaults to cwd).")
     p_rc.set_defaults(func=_cmd_rules_check)
+
+    # doctor
+    p_doc = sub.add_parser(
+        "doctor",
+        help="Deterministic self-check for dead config/rule/doc paths, stale rule anchors, and AGENTS.md budget.",
+    )
+    p_doc.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail with exit code 1 on warnings in addition to errors.",
+    )
+    p_doc.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+    p_doc.add_argument("--path", default=None, help="Repository path (defaults to cwd).")
+    p_doc.set_defaults(func=_cmd_doctor)
 
     # hook
     p_hook = sub.add_parser("hook", help="Antigravity lifecycle hook handler (fast stdlib path).")

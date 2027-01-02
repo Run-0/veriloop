@@ -2,6 +2,17 @@
 
 All notable changes to `veriloop` are documented in this file.
 
+## [0.2.3] - 2027-01-02
+
+### Added
+- **Deterministic Self-Check (`veriloop doctor`, `gates/doctor.py`, `cli.py`)**: Scans `profile.yaml` (`codeowners_path`), `architecture.yaml` (module/contract/ratchet globs, ADR refs), `_index.yaml` (`paths`, `rule_files`, `sync_docs`), `patterns/*.yaml` (dead globs excluding `match_path_only` bans, `related_docs`, and opt-in `verify_exists` symbol/table anchors), `dismissed.md` (expired waivers & dead scopes), pitfall/ADR metadata globs, and doc budgets/dead paths (`--strict`, `--json`).
+- **Deterministic Doc Guard & `_index.yaml` `sync_docs` (`gate-6-docs`, `gates/gate6_docs.py`, `config.py`, `cli.py`)**: Validates Markdown links, repo-anchored backtick paths (`check_backtick_paths: "maps" | "all" | "off"`), `AGENTS.md` line/byte budget (`<= 100` lines / `<= 4096` bytes), and `_index.yaml` `sync_docs` change-to-doc linkage; added `veriloop check --strict` to upgrade Gate 6 warnings to blocking errors and `validate_rules_index_dict()`.
+- **Optional Language Hygiene Adapters & CSS/SCSS Ratchet Template (`adapters/hygiene.py`, `gate5_semgrep.py`, `architecture.yaml.tpl`)**: Added pluggable SEC-1-safe `HygieneAdapter` registry (`shell=False`, system `PATH` only, graceful skip when uninstalled) with built-in `ruff`, `vulture`, `knip`, and `mvn-dep-analyze` adapters under opt-in `hygiene_tools`, and added `**/*.css` / `**/*.scss` to the default `file_size_ratchet.include_globs` template.
+
+### Fixed
+- **Gate 2 Python AST & Net-Delta Assertion Weakening (`gates/gate2_integrity.py`)**: Replaced file-level line regex matching with per-function Python `ast` assertion strength comparison against `merge-base` (and net strong-assertion delta for non-Python tests), eliminating false positives on variable renames and defensive `assert x is not None` guards while still catching genuine weakening.
+- **Gate 4 Contract Noise Reduction (`gates/gate4_contract.py`, `config.py`)**: Added per-group `exclude_globs` and optional `require_contract_signals`, tightened `_CONTRACT_SIGNAL_RE` to add HTTP route/API signals while excluding generic UI/formatter helpers, and suppressed comment-only and pure UI-formatter helper diffs.
+
 ## [0.2.2] - 2026-12-29
 
 ### Fixed

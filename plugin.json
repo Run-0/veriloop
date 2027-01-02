@@ -2,7 +2,7 @@
   "name": "veriloop",
   "displayName": "Veriloop",
   "description": "Engineering quality closed-loop for AI-agent development: self-evolving rules, isolated multi-agent code review (aicr), and 5-gate architectural guardrails.",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "author": {
     "name": "Veriloop Contributors",
     "url": "https://github.com/Run-0/veriloop"

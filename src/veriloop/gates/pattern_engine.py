@@ -80,6 +80,7 @@ _ALLOWED_RULE_KEYS = frozenset(
         "message",
         "remediation_hint",
         "related_docs",
+        "verify_exists",
     }
 )
 _ALLOWED_PRESET_OBJ_KEYS = frozenset(
@@ -141,6 +142,7 @@ class PatternRule:
     message: str = "Pattern rule matched."
     remediation_hint: str = "Refactor to comply with the configured pattern rule."
     related_docs: list[str] = field(default_factory=list)
+    verify_exists: dict[str, Any] | None = None
     source_file: str = ""
     compiled: re.Pattern[str] | None = None
 
@@ -875,6 +877,59 @@ def parse_pattern_sources(
             allow_marker_raw = raw_rule.get("allow_marker", "veriloop-allow")
             allow_marker = str(allow_marker_raw) if allow_marker_raw is not None else ""
 
+            verify_exists_cfg: dict[str, Any] | None = None
+            raw_ve = raw_rule.get("verify_exists")
+            if raw_ve is not None:
+                if isinstance(raw_ve, list):
+                    ve_paths = [str(p) for p in raw_ve if str(p).strip()]
+                    if ve_paths:
+                        verify_exists_cfg = {
+                            "paths": ve_paths,
+                            "pattern": pat,
+                            "case_insensitive": bool(raw_rule.get("case_insensitive", False)),
+                        }
+                    else:
+                        warnings.append(
+                            f"{rel}:rules[{idx}] ({rid}): 'verify_exists' path list is empty; ignored."
+                        )
+                elif isinstance(raw_ve, dict):
+                    for vk in sorted(raw_ve):
+                        if vk not in ("paths", "pattern", "case_insensitive"):
+                            warnings.append(
+                                f"{rel}:rules[{idx}] ({rid}).verify_exists: unknown key '{vk}' (ignored)."
+                            )
+                    raw_vp = raw_ve.get("paths")
+                    if isinstance(raw_vp, str) and raw_vp.strip():
+                        ve_paths = [raw_vp.strip()]
+                    elif isinstance(raw_vp, list):
+                        ve_paths = [str(p) for p in raw_vp if str(p).strip()]
+                    else:
+                        ve_paths = []
+                    ve_pat = str(raw_ve.get("pattern") or pat)
+                    if not ve_paths:
+                        warnings.append(
+                            f"{rel}:rules[{idx}] ({rid}).verify_exists: requires non-empty 'paths'; ignored."
+                        )
+                    else:
+                        try:
+                            re.compile(ve_pat)
+                        except re.error as exc:
+                            warnings.append(
+                                f"{rel}:rules[{idx}] ({rid}).verify_exists: invalid regex {ve_pat!r} ({exc}); ignored."
+                            )
+                        else:
+                            verify_exists_cfg = {
+                                "paths": ve_paths,
+                                "pattern": ve_pat,
+                                "case_insensitive": bool(
+                                    raw_ve.get("case_insensitive", raw_rule.get("case_insensitive", False))
+                                ),
+                            }
+                else:
+                    warnings.append(
+                        f"{rel}:rules[{idx}] ({rid}): 'verify_exists' must be a list of globs or mapping; ignored."
+                    )
+
             full_id = rid if (rid.startswith("pattern:") or rid.startswith("preset:")) else f"pattern:{rid}"
             rule = PatternRule(
                 rule_id=full_id,
@@ -896,6 +951,7 @@ def parse_pattern_sources(
                     or f"Refactor to satisfy rule `{rid}` (see {rel})."
                 ).strip(),
                 related_docs=[str(d) for d in docs_val] or [rel],
+                verify_exists=verify_exists_cfg,
                 source_file=rel,
             )
             if _compile_rule(rule, warnings):
